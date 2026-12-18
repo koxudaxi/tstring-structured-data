@@ -272,6 +272,30 @@ fn reads_a_question_mark_at_the_start_of_a_flow_key_as_the_explicit_key_indicato
 }
 
 #[test]
+fn reads_an_entry_with_nothing_more_indented_after_it_as_empty() {
+    let format = |source: &str| {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        format_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"))
+    };
+
+    for (source, formatted) in [
+        ("-\n- a\n", "- null\n- a"),
+        ("-", "- null"),
+        ("- -", "-\n  - null"),
+        ("?", "null: null"),
+        ("- a\n-", "- a\n- null"),
+        ("a:\n-\n- b\n", "a:\n  - null\n  - b"),
+        ("- &x\n- *x\n", "- &x null\n- *x"),
+        ("- ? \n  : 1\n", "-\n  null: 1"),
+        ("-\n  - a\n", "-\n  - a"),
+        ("?\n- a\n: 1\n", "? [ a ]\n: 1"),
+    ] {
+        assert_eq!(format(source), formatted, "{source:?}");
+    }
+}
+
+#[test]
 fn preserves_required_newline_for_empty_block_scalars() {
     let template =
         TemplateInput::from_segments(vec![TemplateSegment::StaticText("value: |\n".to_owned())]);

@@ -1474,6 +1474,30 @@ def test_yaml_colon_at_the_end_of_the_input_is_a_mapping_indicator() -> None:
         render_data(Template("url: http:"))
 
 
+def test_yaml_block_entry_with_nothing_more_indented_after_it_is_empty() -> None:
+    name = "web"
+
+    assert render_data(Template("-\n- a")) == [None, "a"]
+    assert render_data(Template("-")) == [None]
+    assert render_data(Template("- -")) == [[None]]
+    assert render_data(Template("?")) == {None: None}
+    assert render_data(Template("- ?")) == [{None: None}]
+    assert render_data(Template("- a\n-")) == ["a", None]
+    assert render_data(Template("- -\n  -\n  - a")) == [[None, None, "a"]]
+    assert render_data(Template("a:\n-\n- b")) == {"a": [None, "b"]}
+    assert render_data(Template("- &x\n- *x")) == [None, None]
+    assert render_data(Template("- ? \n  : 1")) == [{None: 1}]
+    assert render_data(Template("?\na: 1")) == {None: None, "a": 1}
+    assert render_data(t"-\n- {name}") == [None, "web"]
+    assert render_text(t"-\n- {name}") == '- null\n- "web"'
+
+    assert render_data(Template("-\n  - a")) == [["a"]]
+    assert render_data(Template("a:\n- b")) == {"a": ["b"]}
+    assert render_data(Template("?\n- a\n: 1")) == {("a",): 1}
+    with pytest.raises(TemplateParseError, match="block sequence cannot start here"):
+        render_data(Template("a: -"))
+
+
 def test_yaml_requires_a_template_object() -> None:
     with pytest.raises(
         TypeError,
