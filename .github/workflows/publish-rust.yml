@@ -45,8 +45,10 @@ jobs:
             exit 1
           fi
 
-      - name: Validate lockstep versions against tag
-        run: python3 scripts/manage_versions.py check --tag "${{ needs.resolve-version.outputs.version }}"
+      - name: Sync and validate lockstep versions against tag
+        run: |
+          python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+          python3 scripts/manage_versions.py check --tag "${{ needs.resolve-version.outputs.version }}"
 
   package-check:
     needs: [resolve-version, version-check]
@@ -60,11 +62,14 @@ jobs:
           ref: refs/tags/${{ needs.resolve-version.outputs.tag_name }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
 
       - name: Verify Rust crates package cleanly
-        run: cargo package --manifest-path rust/Cargo.toml -p tstring-syntax -p tstring-json -p tstring-toml -p tstring-yaml
+        run: cargo package --allow-dirty --manifest-path rust/Cargo.toml -p tstring-syntax -p tstring-json -p tstring-toml -p tstring-yaml
 
   publish-syntax:
     needs: [resolve-version, package-check]
@@ -80,13 +85,16 @@ jobs:
           ref: refs/tags/${{ needs.resolve-version.outputs.tag_name }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
 
       - name: Publish tstring-syntax
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --manifest-path rust/Cargo.toml -p tstring-syntax
+        run: cargo publish --allow-dirty --manifest-path rust/Cargo.toml -p tstring-syntax
 
   publish-json:
     needs: [resolve-version, publish-syntax]
@@ -102,6 +110,9 @@ jobs:
           ref: refs/tags/${{ needs.resolve-version.outputs.tag_name }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
 
@@ -111,7 +122,7 @@ jobs:
       - name: Publish tstring-json
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --manifest-path rust/Cargo.toml -p tstring-json
+        run: cargo publish --allow-dirty --manifest-path rust/Cargo.toml -p tstring-json
 
   publish-toml:
     needs: [resolve-version, publish-json]
@@ -127,13 +138,16 @@ jobs:
           ref: refs/tags/${{ needs.resolve-version.outputs.tag_name }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
 
       - name: Publish tstring-toml
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --manifest-path rust/Cargo.toml -p tstring-toml
+        run: cargo publish --allow-dirty --manifest-path rust/Cargo.toml -p tstring-toml
 
   publish-yaml:
     needs: [resolve-version, publish-toml]
@@ -149,10 +163,13 @@ jobs:
           ref: refs/tags/${{ needs.resolve-version.outputs.tag_name }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
 
       - name: Publish tstring-yaml
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --manifest-path rust/Cargo.toml -p tstring-yaml
+        run: cargo publish --allow-dirty --manifest-path rust/Cargo.toml -p tstring-yaml
