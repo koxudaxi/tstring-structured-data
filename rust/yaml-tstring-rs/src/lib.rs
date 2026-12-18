@@ -6,7 +6,7 @@ use std::str::FromStr;
 use tstring_syntax::{
     BackendError, BackendResult, InterpolationTypeRequirement, NormalizedDocument, NormalizedEntry,
     NormalizedFloat, NormalizedKey, NormalizedKeyEntry, NormalizedStream, NormalizedValue,
-    SourcePosition, SourceSpan, StreamItem, TemplateInput,
+    SourcePosition, SourceSpan, StreamItem, TemplateInput, finite_float_string,
 };
 
 mod materialize;
@@ -3260,7 +3260,7 @@ fn scalar_text_for_tagged_value(value: &YamlOwned) -> Option<Cow<'_, str>> {
         }
         YamlOwned::Value(ScalarOwned::Integer(value)) => Some(Cow::Owned(value.to_string())),
         YamlOwned::Value(ScalarOwned::FloatingPoint(value)) => {
-            Some(Cow::Owned(value.into_inner().to_string()))
+            Some(Cow::Owned(finite_float_string(value.into_inner())))
         }
         YamlOwned::Value(ScalarOwned::String(value)) => Some(Cow::Borrowed(value.as_str())),
         YamlOwned::Tagged(_, value) => scalar_text_for_tagged_value(value),

@@ -391,6 +391,21 @@ impl NormalizedFloat {
     }
 }
 
+/// The text of a finite float that reads back as a float: its shortest
+/// decimal digits, with `.0` when they have no fraction (`1.0`, `-0.0`).
+#[must_use]
+pub fn finite_float_string(value: f64) -> String {
+    debug_assert!(value.is_finite());
+    if value == 0.0 && value.is_sign_negative() {
+        return "-0.0".to_owned();
+    }
+    let mut rendered = value.to_string();
+    if !rendered.contains(['.', 'e', 'E']) {
+        rendered.push_str(".0");
+    }
+    rendered
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateInterpolation {
     pub expression: String,

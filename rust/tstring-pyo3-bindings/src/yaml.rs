@@ -1569,7 +1569,8 @@ fn render_owned_scalar(value: &ScalarOwned) -> String {
             }
         }
         ScalarOwned::Integer(value) => value.to_string(),
-        ScalarOwned::FloatingPoint(value) => value.into_inner().to_string(),
+        // The text that whole-value floats get, so a float stays a float.
+        ScalarOwned::FloatingPoint(value) => finite_float_string(value.into_inner()),
         ScalarOwned::String(value) => serde_json::to_string(value).unwrap(),
     }
 }
