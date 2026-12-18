@@ -2,8 +2,9 @@ use tstring_syntax::{
     InterpolationTypeRequirement, TemplateInput, TemplateInterpolation, TemplateSegment,
 };
 use tstring_toml::{
-    TomlStatementNode, TomlValueNode, check_template, format_template,
-    interpolation_type_requirements, parse_template, parse_validated_template, validate_template,
+    TomlProfile, TomlStatementNode, TomlValueNode, check_template, check_template_with_profile,
+    format_template, interpolation_type_requirements, parse_template, parse_validated_template,
+    validate_template,
 };
 
 fn interpolation(index: usize, expression: &str) -> TemplateSegment {
@@ -212,6 +213,10 @@ fn checks_static_toml_table_structure() {
             &["[[a]]\nb = ", "\n[a]\n"],
             "Conflicting TOML table \"a\" cannot redefine an array-of-tables.",
         ),
+        (
+            &["[a.b.c]\n[a]\nb.y = ", "\n[a.b]\n"],
+            "Duplicate TOML table \"a.b\" cannot be defined more than once: dotted keys already defined it.",
+        ),
     ] {
         let error = check_template(&template_with_values(parts))
             .expect_err("expected TOML table-structure failure");
@@ -230,6 +235,7 @@ fn leaves_table_structure_under_interpolated_keys_to_render_time() {
         &["[[", "]]\nname = 1\n[[", "]]\nname = 2\n"],
         &["[[a]]\nname = ", "\n[[a]]\nname = 2\n"],
         &["[a.b]\nc = 1\n[a]\nd = ", "\n"],
+        &["[a.b.c]\n[a]\nb.y = ", "\n[a.b.d]\n"],
     ] {
         check_template(&template_with_values(parts)).expect("expected check success");
     }
@@ -254,10 +260,69 @@ fn toml_parse_errors_name_unclosed_collections() {
             &["value = { a = ", ""],
             "Unclosed TOML inline table: expected ',' or '}'.",
         ),
+        (
+            &["value = {"],
+            "Unclosed TOML inline table: expected a key or '}'.",
+        ),
+        (
+            &["value = { a = ", ","],
+            "Unclosed TOML inline table: expected a key or '}'.",
+        ),
+        (
+            &["value = { a = ", "\nb = 2 }\n"],
+            "Expected ',' or '}' after a TOML inline table entry.",
+        ),
+        (
+            &["value = { a = 1\nb = 2 }\n"],
+            "Expected ',' or '}' after a TOML inline table entry.",
+        ),
+        (
+            &["value = { a = [1\nb = 2] }\n"],
+            "Expected ',' or ']' after a TOML array item.",
+        ),
     ] {
         let error =
             check_template(&template_with_values(parts)).expect_err("expected TOML parse failure");
         assert_eq!(error.diagnostics[0].code, "toml.parse", "{parts:?}");
         assert_eq!(error.message, expected, "{parts:?}");
     }
+}
+
+#[test]
+fn toml_1_0_inline_tables_name_the_missing_key_after_a_comma() {
+    let template = template_with_values(&["value = { a = ", ","]);
+    let error = check_template_with_profile(&template, TomlProfile::V1_0)
+        .expect_err("expected TOML parse failure");
+    assert_eq!(
+        error.message,
+        "Unclosed TOML inline table: expected a key after ','."
+    );
+}
+
+#[test]
+fn toml_1_1_inline_tables_allow_line_breaks_between_entries() {
+    for parts in [
+        &["value = { a = ", "\n}\n"][..],
+        &["value = { a = ", " # note\n, b = 2 }\n"],
+        &["value = { a = 1\n, b = ", " }\n"],
+        &["value = {\n  a = [1\n  , 2],\n  b = ", ",\n}\n"],
+    ] {
+        check_template_with_profile(&template_with_values(parts), TomlProfile::V1_1)
+            .expect("expected check success");
+    }
+}
+
+#[test]
+fn checks_deeply_nested_dotted_keys() {
+    let deep_key = vec!["a"; 120_000].join(".");
+
+    let template = template_with_values(&[&format!("{deep_key} = "), "\n"]);
+    check_template(&template).expect("expected check success");
+
+    let template = template_with_values(&[&format!("{deep_key} = 1\n{deep_key} = "), "\n"]);
+    let error = check_template(&template).expect_err("expected TOML table-structure failure");
+    assert_eq!(
+        error.message,
+        "Duplicate TOML key \"a\" cannot be assigned more than once."
+    );
 }

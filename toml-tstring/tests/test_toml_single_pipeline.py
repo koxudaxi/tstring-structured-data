@@ -59,3 +59,11 @@ def test_toml_static_table_conflicts_name_the_table() -> None:
         match='Conflicting TOML table "a" cannot redefine an array-of-tables',
     ):
         render_text(Template("[[a]]\nb = 1\n[a]\nc = 2\n"))
+
+
+def test_toml_dotted_keys_define_implicit_tables() -> None:
+    with pytest.raises(
+        TemplateSemanticError,
+        match='Duplicate TOML table "a.b" cannot be defined more than once',
+    ):
+        render_text(Template("[a.b.c]\n[a]\nb.y = 2\n[a.b]\n"))

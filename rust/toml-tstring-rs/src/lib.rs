@@ -554,19 +554,17 @@ impl TomlParser {
             probe += 1;
         }
         let item = &self.items[probe];
+        // A bare value never spans a comment or a line break, also inside an
+        // inline table whose profile allows newlines between entries.
         if self.inline_table_depth > 0 {
             return match context {
                 "array" => matches!(
                     item,
                     StreamItem::Eof { .. }
                         | StreamItem::Char {
-                            ch: ',' | ']' | '#',
+                            ch: ',' | ']' | '#' | '\n',
                             ..
                         }
-                ),
-                _ if self.profile.allows_inline_table_newlines() => matches!(
-                    item,
-                    StreamItem::Eof { .. } | StreamItem::Char { ch: ',' | '}', .. }
                 ),
                 _ => matches!(
                     item,
@@ -645,6 +643,14 @@ impl TomlParser {
             });
         }
         loop {
+            if self.current_kind() == "eof" {
+                let message = if entries.is_empty() || self.profile.allows_inline_table_newlines() {
+                    "Unclosed TOML inline table: expected a key or '}'."
+                } else {
+                    "Unclosed TOML inline table: expected a key after ','."
+                };
+                return Err(self.error(message));
+            }
             let entry_start = self.mark();
             let key_path = self.parse_key_path(false)?;
             self.skip_horizontal_space();
@@ -1335,8 +1341,8 @@ impl<V> TomlTableState<V> {
         access: TomlTableAccess,
         span: Option<&SourceSpan>,
     ) -> BackendResult<&mut Self> {
-        let name = path[..=index].join(".");
-        let full_name = path.join(".");
+        let name = || path[..=index].join(".");
+        let full_name = || path.join(".");
         let dotted_outside_scope = matches!(
             access,
             TomlTableAccess::Assignment {
@@ -1350,15 +1356,26 @@ impl<V> TomlTableState<V> {
             TomlTableEntry::Table(table) if dotted_outside_scope && table.explicit => {
                 Err(table_structure_error(
                     format!(
-                        "Conflicting TOML table structure: table {name:?} was defined by a header, so dotted key {full_name:?} cannot extend it here."
+                        "Conflicting TOML table structure: table {:?} was defined by a header, so dotted key {:?} cannot extend it here.",
+                        name(),
+                        full_name()
                     ),
                     span,
                 ))
             }
-            TomlTableEntry::Table(table) => Ok(table),
+            TomlTableEntry::Table(table) => {
+                // A dotted key that goes through an implicit table defines it,
+                // so a later header cannot define it again.
+                if dotted_outside_scope {
+                    table.header_reopenable = false;
+                }
+                Ok(table)
+            }
             TomlTableEntry::ArrayOfTables(_) if dotted_outside_scope => Err(table_structure_error(
                 format!(
-                    "Conflicting TOML table structure: {name:?} is an array of tables, so dotted key {full_name:?} cannot extend it."
+                    "Conflicting TOML table structure: {:?} is an array of tables, so dotted key {:?} cannot extend it.",
+                    name(),
+                    full_name()
                 ),
                 span,
             )),
@@ -1367,7 +1384,9 @@ impl<V> TomlTableState<V> {
                 .ok_or_else(|| BackendError::semantic("Invalid TOML array-of-table state.")),
             TomlTableEntry::Value(..) => Err(table_structure_error(
                 format!(
-                    "Conflicting TOML table structure: {name:?} already holds a value, so {full_name:?} cannot be defined."
+                    "Conflicting TOML table structure: {:?} already holds a value, so {:?} cannot be defined.",
+                    name(),
+                    full_name()
                 ),
                 span,
             )),
@@ -1375,9 +1394,36 @@ impl<V> TomlTableState<V> {
     }
 }
 
+/// Drops nested tables one at a time: a dotted key or header path can nest
+/// tables deeper than the recursion of a derived drop allows.
+impl<V> Drop for TomlTableState<V> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        Self::take_child_tables(&mut self.entries, &mut pending);
+        while let Some(mut table) = pending.pop() {
+            Self::take_child_tables(&mut table.entries, &mut pending);
+        }
+    }
+}
+
+impl<V> TomlTableState<V> {
+    fn take_child_tables(
+        entries: &mut BTreeMap<String, TomlTableEntry<V>>,
+        pending: &mut Vec<TomlTableState<V>>,
+    ) {
+        for entry in std::mem::take(entries).into_values() {
+            match entry {
+                TomlTableEntry::Table(table) => pending.push(table),
+                TomlTableEntry::ArrayOfTables(tables) => pending.extend(tables),
+                TomlTableEntry::Value(..) => {}
+            }
+        }
+    }
+}
+
 impl TomlTableState<toml::Value> {
-    fn into_table(self) -> toml::Table {
-        self.entries
+    fn into_table(mut self) -> toml::Table {
+        std::mem::take(&mut self.entries)
             .into_iter()
             .map(|(key, entry)| {
                 let value = match entry {
