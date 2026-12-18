@@ -1,13 +1,12 @@
 use crate::{BoundTemplate, exact_integer_string, finite_float_string};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDict, PyList, PyTime, PyTuple};
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use tstring_syntax::{BackendError, BackendResult};
 use tstring_toml::{
     TomlDocumentNode, TomlInterpolationNode, TomlKeyPathNode, TomlKeySegmentNode,
     TomlKeySegmentValue, TomlProfile, TomlStatementNode, TomlStringNode, TomlStringPart,
-    TomlValueNode,
+    TomlTableBuilder, TomlValueNode, TomlValueShape,
 };
 
 pub struct TomlRenderOutput {
@@ -151,8 +150,7 @@ fn execute_toml_native(
     profile: TomlProfile,
     node: &TomlDocumentNode,
 ) -> BackendResult<TomlSemanticArtifact> {
-    let mut native = toml::Table::new();
-    let mut state = TableState::default();
+    let mut tables = TomlTableBuilder::new();
     let mut current_table_path: Option<Vec<String>> = None;
     let mut statement_projections = Vec::with_capacity(node.statements.len());
 
@@ -167,12 +165,12 @@ fn execute_toml_native(
                     key_projection.segments.clone()
                 };
                 let scope_depth = current_table_path.as_ref().map_or(0, Vec::len);
-                assign_in_table(
-                    &mut native,
-                    &mut state,
+                tables.assign(
                     &full_path,
                     scope_depth,
-                    value_projection.native.clone(),
+                    TomlValueShape::of(&value_projection.native),
+                    value_projection.native,
+                    Some(&statement.key_path.span),
                 )?;
                 statement_projections.push(TomlStatementProjection::Assignment {
                     key_text: key_projection.text,
@@ -181,7 +179,7 @@ fn execute_toml_native(
             }
             TomlStatementNode::TableHeader(statement) => {
                 let key_projection = resolve_key_path(py, prepared, &statement.key_path)?;
-                ensure_table(&mut native, &mut state, &key_projection.segments)?;
+                tables.define_table(&key_projection.segments, Some(&statement.key_path.span))?;
                 current_table_path = Some(key_projection.segments);
                 statement_projections.push(TomlStatementProjection::TableHeader {
                     key_text: key_projection.text,
@@ -189,7 +187,8 @@ fn execute_toml_native(
             }
             TomlStatementNode::ArrayTableHeader(statement) => {
                 let key_projection = resolve_key_path(py, prepared, &statement.key_path)?;
-                append_array_table(&mut native, &mut state, &key_projection.segments)?;
+                tables
+                    .append_array_table(&key_projection.segments, Some(&statement.key_path.span))?;
                 current_table_path = Some(key_projection.segments);
                 statement_projections.push(TomlStatementProjection::ArrayTableHeader {
                     key_text: key_projection.text,
@@ -199,7 +198,7 @@ fn execute_toml_native(
     }
 
     Ok(TomlSemanticArtifact {
-        native,
+        native: tables.into_table(),
         statement_projections,
     })
 }
@@ -325,26 +324,25 @@ fn resolve_value(
             })
         }
         TomlValueNode::InlineTable(node) => {
-            let mut table = toml::Table::new();
-            let mut state = TableState::default();
+            let mut tables = TomlTableBuilder::new();
             let mut entries = Vec::with_capacity(node.entries.len());
             for entry in &node.entries {
                 let key_projection = resolve_key_path(py, prepared, &entry.key_path)?;
                 let value_projection = resolve_value(py, prepared, profile, &entry.value)?;
-                assign_in_table(
-                    &mut table,
-                    &mut state,
-                    &key_projection.segments,
-                    0,
-                    value_projection.native.clone(),
-                )?;
                 entries.push(format!(
                     "{} = {}",
                     key_projection.text, value_projection.text
                 ));
+                tables.assign(
+                    &key_projection.segments,
+                    0,
+                    TomlValueShape::of(&value_projection.native),
+                    value_projection.native,
+                    Some(&entry.key_path.span),
+                )?;
             }
             Ok(TomlValueProjection {
-                native: toml::Value::Table(table),
+                native: toml::Value::Table(tables.into_table()),
                 text: if entries.is_empty() {
                     "{}".to_owned()
                 } else {
@@ -571,25 +569,6 @@ fn render_python_value(
     ))
 }
 
-#[derive(Default)]
-struct TableState {
-    children: BTreeMap<String, ValueState>,
-    frozen: bool,
-    explicit: bool,
-    header_reopenable: bool,
-}
-
-struct ArrayState {
-    items: Vec<ValueState>,
-    array_of_tables: bool,
-}
-
-enum ValueState {
-    Scalar,
-    Table(TableState),
-    Array(ArrayState),
-}
-
 fn join_paths(left: &[String], right: &[String]) -> Vec<String> {
     let mut path = left.to_vec();
     path.extend(right.iter().cloned());
@@ -641,224 +620,6 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .ok()
         .and_then(|name| name.extract::<String>().ok())
         .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn assign_in_table(
-    base: &mut toml::Table,
-    state: &mut TableState,
-    path: &[String],
-    scope_depth: usize,
-    value: toml::Value,
-) -> BackendResult<()> {
-    let mut cursor = base;
-    let mut cursor_state = state;
-    for (index, segment) in path[..path.len() - 1].iter().enumerate() {
-        let (next_table, next_state) = descend_table(
-            cursor,
-            cursor_state,
-            segment,
-            CreateMode::Assignment {
-                in_current_scope: index < scope_depth,
-            },
-        )?;
-        cursor = next_table;
-        cursor_state = next_state;
-    }
-    let leaf = path[path.len() - 1].clone();
-    if cursor_state.children.contains_key(&leaf) {
-        return Err(BackendError::semantic(format!(
-            "Duplicate TOML key {leaf:?} cannot be assigned more than once."
-        )));
-    }
-    cursor_state
-        .children
-        .insert(leaf.clone(), state_from_value(&value, true));
-    cursor.insert(leaf, value);
-    Ok(())
-}
-
-fn ensure_table(
-    root: &mut toml::Table,
-    state: &mut TableState,
-    path: &[String],
-) -> BackendResult<()> {
-    let mut cursor = root;
-    let mut cursor_state = state;
-    for segment in &path[..path.len() - 1] {
-        let (next_table, next_state) =
-            descend_table(cursor, cursor_state, segment, CreateMode::Header)?;
-        cursor = next_table;
-        cursor_state = next_state;
-    }
-
-    let leaf = path[path.len() - 1].clone();
-    match cursor_state.children.get(&leaf) {
-        None => {
-            cursor.insert(leaf.clone(), toml::Value::Table(toml::Table::new()));
-            cursor_state.children.insert(
-                leaf,
-                ValueState::Table(TableState {
-                    explicit: true,
-                    header_reopenable: true,
-                    ..TableState::default()
-                }),
-            );
-            Ok(())
-        }
-        Some(ValueState::Table(existing))
-            if !existing.frozen && !existing.explicit && existing.header_reopenable =>
-        {
-            let Some(ValueState::Table(existing)) = cursor_state.children.get_mut(&leaf) else {
-                unreachable!();
-            };
-            existing.explicit = true;
-            Ok(())
-        }
-        Some(ValueState::Table(_)) => Err(BackendError::semantic(format!(
-            "Duplicate TOML table {:?} cannot be defined more than once.",
-            path.join(".")
-        ))),
-        Some(ValueState::Array(ArrayState {
-            array_of_tables: true,
-            ..
-        })) => Err(BackendError::semantic(format!(
-            "Conflicting TOML table {:?} cannot redefine an array-of-tables.",
-            path.join(".")
-        ))),
-        _ => Err(BackendError::semantic("Conflicting TOML table structure.")),
-    }
-}
-
-fn append_array_table(
-    root: &mut toml::Table,
-    state: &mut TableState,
-    path: &[String],
-) -> BackendResult<()> {
-    let mut cursor = root;
-    let mut cursor_state = state;
-    for segment in &path[..path.len() - 1] {
-        let (next_table, next_state) =
-            descend_table(cursor, cursor_state, segment, CreateMode::Header)?;
-        cursor = next_table;
-        cursor_state = next_state;
-    }
-    let leaf = path[path.len() - 1].clone();
-    if !cursor_state.children.contains_key(&leaf) {
-        cursor.insert(leaf.clone(), toml::Value::Array(Vec::new()));
-        cursor_state.children.insert(
-            leaf.clone(),
-            ValueState::Array(ArrayState {
-                items: Vec::new(),
-                array_of_tables: true,
-            }),
-        );
-    }
-    match (cursor.get_mut(&leaf), cursor_state.children.get_mut(&leaf)) {
-        (Some(toml::Value::Array(array)), Some(ValueState::Array(array_state)))
-            if array_state.array_of_tables =>
-        {
-            array.push(toml::Value::Table(toml::Table::new()));
-            array_state.items.push(ValueState::Table(TableState {
-                explicit: true,
-                header_reopenable: true,
-                ..TableState::default()
-            }));
-            Ok(())
-        }
-        (Some(toml::Value::Table(_)), Some(ValueState::Table(_))) => {
-            Err(BackendError::semantic(format!(
-                "Conflicting TOML array-of-tables {:?} cannot redefine a table.",
-                path.join(".")
-            )))
-        }
-        _ => Err(BackendError::semantic(
-            "Conflicting TOML array-of-table structure.",
-        )),
-    }
-}
-
-fn descend_table<'a>(
-    table: &'a mut toml::Table,
-    state: &'a mut TableState,
-    segment: &str,
-    create_mode: CreateMode,
-) -> BackendResult<(&'a mut toml::Table, &'a mut TableState)> {
-    if !state.children.contains_key(segment) {
-        table.insert(segment.to_owned(), toml::Value::Table(toml::Table::new()));
-        state.children.insert(
-            segment.to_owned(),
-            ValueState::Table(TableState {
-                header_reopenable: matches!(create_mode, CreateMode::Header),
-                ..TableState::default()
-            }),
-        );
-    }
-
-    match (table.get_mut(segment), state.children.get_mut(segment)) {
-        (Some(toml::Value::Table(next_table)), Some(ValueState::Table(next_state))) => {
-            if next_state.frozen {
-                return Err(BackendError::semantic("Conflicting TOML table structure."));
-            }
-            if let CreateMode::Assignment { in_current_scope } = create_mode
-                && next_state.explicit
-                && !in_current_scope
-            {
-                return Err(BackendError::semantic("Conflicting TOML table structure."));
-            }
-            Ok((next_table, next_state))
-        }
-        (Some(toml::Value::Array(array)), Some(ValueState::Array(array_state)))
-            if array_state.array_of_tables =>
-        {
-            if matches!(
-                create_mode,
-                CreateMode::Assignment {
-                    in_current_scope: false
-                }
-            ) {
-                return Err(BackendError::semantic("Conflicting TOML table structure."));
-            }
-            let Some(toml::Value::Table(next_table)) = array.last_mut() else {
-                return Err(BackendError::semantic("Invalid TOML array-of-table state."));
-            };
-            let Some(ValueState::Table(next_state)) = array_state.items.last_mut() else {
-                return Err(BackendError::semantic("Invalid TOML array-of-table state."));
-            };
-            if next_state.frozen {
-                return Err(BackendError::semantic("Conflicting TOML table structure."));
-            }
-            Ok((next_table, next_state))
-        }
-        _ => Err(BackendError::semantic("Conflicting TOML table structure.")),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CreateMode {
-    Assignment { in_current_scope: bool },
-    Header,
-}
-
-fn state_from_value(value: &toml::Value, frozen: bool) -> ValueState {
-    match value {
-        toml::Value::Table(table) => ValueState::Table(TableState {
-            children: table
-                .iter()
-                .map(|(key, item)| (key.clone(), state_from_value(item, true)))
-                .collect(),
-            frozen,
-            explicit: false,
-            header_reopenable: false,
-        }),
-        toml::Value::Array(items) => ValueState::Array(ArrayState {
-            items: items
-                .iter()
-                .map(|item| state_from_value(item, true))
-                .collect(),
-            array_of_tables: false,
-        }),
-        _ => ValueState::Scalar,
-    }
 }
 
 fn is_bare_key(value: &str) -> bool {
@@ -1045,8 +806,7 @@ fn materialize_python_value(
         return Ok(toml::Value::Array(items));
     }
     if let Ok(dict) = value.downcast::<PyDict>() {
-        let mut table = toml::Table::new();
-        let mut state = TableState::default();
+        let mut tables = TomlTableBuilder::new();
         for (key, item) in dict.iter() {
             let key = key.extract::<String>().map_err(|_| {
                 BackendError::unrepresentable_at(
@@ -1059,15 +819,10 @@ fn materialize_python_value(
                     span.clone(),
                 )
             })?;
-            assign_in_table(
-                &mut table,
-                &mut state,
-                &[key],
-                0,
-                materialize_python_value(&item, expression, span.clone())?,
-            )?;
+            let item = materialize_python_value(&item, expression, span.clone())?;
+            tables.assign(&[key], 0, TomlValueShape::of(&item), item, None)?;
         }
-        return Ok(toml::Value::Table(table));
+        return Ok(toml::Value::Table(tables.into_table()));
     }
     if let Ok(tuple) = value.downcast::<PyTuple>() {
         let mut items = Vec::new();

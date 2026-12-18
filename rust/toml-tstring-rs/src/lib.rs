@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use tstring_syntax::{
     BackendError, BackendResult, InterpolationTypeRequirement, NormalizedDate, NormalizedDocument,
     NormalizedEntry, NormalizedFloat, NormalizedKey, NormalizedLocalDateTime,
@@ -332,6 +333,28 @@ impl TomlParser {
         Ok(())
     }
 
+    /// Consumes the ',' after an array item or inline-table entry whose
+    /// closing bracket did not follow.
+    fn consume_member_separator(
+        &mut self,
+        collection: &str,
+        member: &str,
+        close: char,
+    ) -> BackendResult<()> {
+        if self.current_char() == Some(',') {
+            self.advance();
+            return Ok(());
+        }
+        if self.current_kind() == "eof" {
+            return Err(self.error(format!(
+                "Unclosed TOML {collection}: expected ',' or '{close}'."
+            )));
+        }
+        Err(self.error(format!(
+            "Expected ',' or '{close}' after a TOML {collection} {member}."
+        )))
+    }
+
     fn parse_assignment(&mut self) -> BackendResult<TomlAssignmentNode> {
         let start = self.mark();
         let key_path = self.parse_key_path(false)?;
@@ -585,13 +608,16 @@ impl TomlParser {
             });
         }
         loop {
+            if self.current_kind() == "eof" {
+                return Err(self.error("Unclosed TOML array: expected a value or ']'."));
+            }
             items.push(self.parse_value("array")?);
             self.skip_value_space("array");
             if self.current_char() == Some(']') {
                 self.advance();
                 break;
             }
-            self.consume_char(',')?;
+            self.consume_member_separator("array", "item", ']')?;
             self.skip_value_space("array");
             if self.current_char() == Some(']') {
                 self.advance();
@@ -634,7 +660,7 @@ impl TomlParser {
                 self.advance();
                 break;
             }
-            self.consume_char(',')?;
+            self.consume_member_separator("inline table", "entry", '}')?;
             self.skip_value_space("inline");
             if self.current_char() == Some('}') {
                 if !self.profile.allows_inline_table_newlines() {
@@ -1092,6 +1118,389 @@ pub fn materialize_value_source(
     materialize_value_source_direct(profile, source_text)
 }
 
+/// Shape of a value assigned to a TOML key. An assigned value is closed:
+/// headers and dotted keys cannot extend it later, so the table rules only
+/// need its shape, and only to word their errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TomlValueShape {
+    Scalar,
+    Array,
+    Table,
+}
+
+impl TomlValueShape {
+    #[must_use]
+    pub fn of(value: &toml::Value) -> Self {
+        match value {
+            toml::Value::Table(_) => Self::Table,
+            toml::Value::Array(_) => Self::Array,
+            _ => Self::Scalar,
+        }
+    }
+}
+
+/// The tables of one TOML document or inline table, built statement by
+/// statement under TOML's rules: a key is assigned once, a table is defined
+/// once, dotted keys cannot extend values or (outside their section) tables
+/// defined by headers, and arrays of tables only grow through `[[...]]`.
+///
+/// Template validation runs it over the keys known before rendering, so
+/// these mistakes are reported without interpolation values; rendering runs
+/// it over every resolved key and keeps the values (`V`).
+#[derive(Clone, Debug)]
+pub struct TomlTableBuilder<V> {
+    root: TomlTableState<V>,
+}
+
+#[derive(Clone, Debug)]
+struct TomlTableState<V> {
+    entries: BTreeMap<String, TomlTableEntry<V>>,
+    explicit: bool,
+    header_reopenable: bool,
+}
+
+#[derive(Clone, Debug)]
+enum TomlTableEntry<V> {
+    Value(TomlValueShape, V),
+    Table(TomlTableState<V>),
+    ArrayOfTables(Vec<TomlTableState<V>>),
+}
+
+#[derive(Clone, Copy)]
+enum TomlTableAccess {
+    Header,
+    Assignment { in_current_scope: bool },
+}
+
+impl<V> Default for TomlTableBuilder<V> {
+    fn default() -> Self {
+        Self {
+            root: TomlTableState::new(false, false),
+        }
+    }
+}
+
+impl<V> TomlTableBuilder<V> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `key = value`, where `path` is the full key path and its first
+    /// `scope_depth` segments name the table of the current `[header]`.
+    pub fn assign(
+        &mut self,
+        path: &[String],
+        scope_depth: usize,
+        shape: TomlValueShape,
+        value: V,
+        span: Option<&SourceSpan>,
+    ) -> BackendResult<()> {
+        let (leaf, parent) = split_table_path(path, span)?;
+        let mut table = &mut self.root;
+        for index in 0..parent.len() {
+            let access = TomlTableAccess::Assignment {
+                in_current_scope: index < scope_depth,
+            };
+            table = table.descend(path, index, access, span)?;
+        }
+        if table.entries.contains_key(leaf) {
+            return Err(table_structure_error(
+                format!("Duplicate TOML key {leaf:?} cannot be assigned more than once."),
+                span,
+            ));
+        }
+        table
+            .entries
+            .insert(leaf.clone(), TomlTableEntry::Value(shape, value));
+        Ok(())
+    }
+
+    /// Records a `[path]` header.
+    pub fn define_table(
+        &mut self,
+        path: &[String],
+        span: Option<&SourceSpan>,
+    ) -> BackendResult<()> {
+        let (leaf, parent) = split_table_path(path, span)?;
+        let mut table = &mut self.root;
+        for index in 0..parent.len() {
+            table = table.descend(path, index, TomlTableAccess::Header, span)?;
+        }
+        let name = path.join(".");
+        match table.entries.get_mut(leaf) {
+            None => {
+                table.entries.insert(
+                    leaf.clone(),
+                    TomlTableEntry::Table(TomlTableState::new(true, true)),
+                );
+                Ok(())
+            }
+            Some(TomlTableEntry::Table(existing))
+                if !existing.explicit && existing.header_reopenable =>
+            {
+                existing.explicit = true;
+                Ok(())
+            }
+            Some(TomlTableEntry::Table(existing)) if !existing.explicit => {
+                Err(table_structure_error(
+                    format!(
+                        "Duplicate TOML table {name:?} cannot be defined more than once: dotted keys already defined it."
+                    ),
+                    span,
+                ))
+            }
+            Some(TomlTableEntry::Table(_)) => Err(table_structure_error(
+                format!("Duplicate TOML table {name:?} cannot be defined more than once."),
+                span,
+            )),
+            Some(TomlTableEntry::Value(TomlValueShape::Table, _)) => Err(table_structure_error(
+                format!(
+                    "Duplicate TOML table {name:?} cannot be defined more than once: it is already an inline table."
+                ),
+                span,
+            )),
+            Some(TomlTableEntry::ArrayOfTables(_)) => Err(table_structure_error(
+                format!("Conflicting TOML table {name:?} cannot redefine an array-of-tables."),
+                span,
+            )),
+            Some(TomlTableEntry::Value(..)) => Err(table_structure_error(
+                format!(
+                    "Conflicting TOML table structure: {name:?} already holds a value, so [{name}] cannot define it as a table."
+                ),
+                span,
+            )),
+        }
+    }
+
+    /// Records a `[[path]]` header.
+    pub fn append_array_table(
+        &mut self,
+        path: &[String],
+        span: Option<&SourceSpan>,
+    ) -> BackendResult<()> {
+        let (leaf, parent) = split_table_path(path, span)?;
+        let mut table = &mut self.root;
+        for index in 0..parent.len() {
+            table = table.descend(path, index, TomlTableAccess::Header, span)?;
+        }
+        let name = path.join(".");
+        match table
+            .entries
+            .entry(leaf.clone())
+            .or_insert_with(|| TomlTableEntry::ArrayOfTables(Vec::new()))
+        {
+            TomlTableEntry::ArrayOfTables(tables) => {
+                tables.push(TomlTableState::new(true, true));
+                Ok(())
+            }
+            TomlTableEntry::Table(_) | TomlTableEntry::Value(TomlValueShape::Table, _) => {
+                Err(table_structure_error(
+                    format!("Conflicting TOML array-of-tables {name:?} cannot redefine a table."),
+                    span,
+                ))
+            }
+            TomlTableEntry::Value(..) => Err(table_structure_error(
+                format!(
+                    "Conflicting TOML array-of-tables {name:?}: the key already holds a value."
+                ),
+                span,
+            )),
+        }
+    }
+}
+
+impl TomlTableBuilder<toml::Value> {
+    #[must_use]
+    pub fn into_table(self) -> toml::Table {
+        self.root.into_table()
+    }
+}
+
+impl<V> TomlTableState<V> {
+    fn new(explicit: bool, header_reopenable: bool) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            explicit,
+            header_reopenable,
+        }
+    }
+
+    /// Steps into `path[index]` on the way to a deeper key, creating an
+    /// implicit table when it is missing.
+    fn descend(
+        &mut self,
+        path: &[String],
+        index: usize,
+        access: TomlTableAccess,
+        span: Option<&SourceSpan>,
+    ) -> BackendResult<&mut Self> {
+        let name = path[..=index].join(".");
+        let full_name = path.join(".");
+        let dotted_outside_scope = matches!(
+            access,
+            TomlTableAccess::Assignment {
+                in_current_scope: false
+            }
+        );
+        let entry = self.entries.entry(path[index].clone()).or_insert_with(|| {
+            TomlTableEntry::Table(Self::new(false, matches!(access, TomlTableAccess::Header)))
+        });
+        match entry {
+            TomlTableEntry::Table(table) if dotted_outside_scope && table.explicit => {
+                Err(table_structure_error(
+                    format!(
+                        "Conflicting TOML table structure: table {name:?} was defined by a header, so dotted key {full_name:?} cannot extend it here."
+                    ),
+                    span,
+                ))
+            }
+            TomlTableEntry::Table(table) => Ok(table),
+            TomlTableEntry::ArrayOfTables(_) if dotted_outside_scope => Err(table_structure_error(
+                format!(
+                    "Conflicting TOML table structure: {name:?} is an array of tables, so dotted key {full_name:?} cannot extend it."
+                ),
+                span,
+            )),
+            TomlTableEntry::ArrayOfTables(tables) => tables
+                .last_mut()
+                .ok_or_else(|| BackendError::semantic("Invalid TOML array-of-table state.")),
+            TomlTableEntry::Value(..) => Err(table_structure_error(
+                format!(
+                    "Conflicting TOML table structure: {name:?} already holds a value, so {full_name:?} cannot be defined."
+                ),
+                span,
+            )),
+        }
+    }
+}
+
+impl TomlTableState<toml::Value> {
+    fn into_table(self) -> toml::Table {
+        self.entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let value = match entry {
+                    TomlTableEntry::Value(_, value) => value,
+                    TomlTableEntry::Table(table) => toml::Value::Table(table.into_table()),
+                    TomlTableEntry::ArrayOfTables(tables) => toml::Value::Array(
+                        tables
+                            .into_iter()
+                            .map(|table| toml::Value::Table(table.into_table()))
+                            .collect(),
+                    ),
+                };
+                (key, value)
+            })
+            .collect()
+    }
+}
+
+fn split_table_path<'a>(
+    path: &'a [String],
+    span: Option<&SourceSpan>,
+) -> BackendResult<(&'a String, &'a [String])> {
+    path.split_last()
+        .ok_or_else(|| table_structure_error("Expected a TOML key.".to_owned(), span))
+}
+
+fn table_structure_error(message: String, span: Option<&SourceSpan>) -> BackendError {
+    BackendError::semantic_at("tstring.semantic", message, span.cloned())
+}
+
+/// Applies [`TomlTableBuilder`] to the keys that are known before rendering:
+/// keys and headers without interpolations. Statements with interpolated keys
+/// are left to rendering; skipping them never hides a conflict between the
+/// remaining statements, except that the section after such a header is
+/// unknown, and after such a `[[...]]` header any later header may refer to
+/// the newly appended table.
+fn validate_table_structure(document: &TomlDocumentNode) -> BackendResult<()> {
+    let mut tables = TomlTableBuilder::<()>::new();
+    let mut section = Some(Vec::new());
+    let mut headers_known = true;
+    for statement in &document.statements {
+        match statement {
+            TomlStatementNode::Assignment(node) => {
+                validate_value_table_structure(&node.value)?;
+                if let (Some(table), Some(key)) = (&section, static_key_path(&node.key_path)) {
+                    let path = [table.as_slice(), key.as_slice()].concat();
+                    let shape = static_value_shape(&node.value);
+                    tables.assign(&path, table.len(), shape, (), Some(&node.key_path.span))?;
+                }
+            }
+            TomlStatementNode::TableHeader(node) => {
+                section = static_key_path(&node.key_path).filter(|_| headers_known);
+                if let Some(path) = &section {
+                    tables.define_table(path, Some(&node.key_path.span))?;
+                }
+            }
+            TomlStatementNode::ArrayTableHeader(node) => {
+                section = static_key_path(&node.key_path).filter(|_| headers_known);
+                match &section {
+                    Some(path) => tables.append_array_table(path, Some(&node.key_path.span))?,
+                    None => headers_known = false,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_value_table_structure(value: &TomlValueNode) -> BackendResult<()> {
+    match value {
+        TomlValueNode::Array(node) => {
+            for item in &node.items {
+                validate_value_table_structure(item)?;
+            }
+            Ok(())
+        }
+        TomlValueNode::InlineTable(node) => {
+            let mut tables = TomlTableBuilder::<()>::new();
+            for entry in &node.entries {
+                validate_value_table_structure(&entry.value)?;
+                if let Some(path) = static_key_path(&entry.key_path) {
+                    let shape = static_value_shape(&entry.value);
+                    tables.assign(&path, 0, shape, (), Some(&entry.key_path.span))?;
+                }
+            }
+            Ok(())
+        }
+        TomlValueNode::String(_) | TomlValueNode::Literal(_) | TomlValueNode::Interpolation(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn static_key_path(node: &TomlKeyPathNode) -> Option<Vec<String>> {
+    node.segments
+        .iter()
+        .map(|segment| match &segment.value {
+            TomlKeySegmentValue::Bare(value) => Some(value.clone()),
+            TomlKeySegmentValue::String(value) => value
+                .chunks
+                .iter()
+                .map(|chunk| match chunk {
+                    TomlStringPart::Chunk(chunk) => Some(chunk.value.as_str()),
+                    TomlStringPart::Interpolation(_) => None,
+                })
+                .collect(),
+            TomlKeySegmentValue::Interpolation(_) => None,
+        })
+        .collect()
+}
+
+/// An interpolated value's shape is only known after rendering; whatever it
+/// is, the value is closed, so treating it as a scalar changes no verdict.
+fn static_value_shape(value: &TomlValueNode) -> TomlValueShape {
+    match value {
+        TomlValueNode::Array(_) => TomlValueShape::Array,
+        TomlValueNode::InlineTable(_) => TomlValueShape::Table,
+        TomlValueNode::String(_) | TomlValueNode::Literal(_) | TomlValueNode::Interpolation(_) => {
+            TomlValueShape::Scalar
+        }
+    }
+}
+
 pub fn parse_template_with_profile(
     template: &TemplateInput,
     profile: TomlProfile,
@@ -1117,10 +1526,9 @@ pub fn parse_validated_template_with_profile(
     template: &TemplateInput,
     profile: TomlProfile,
 ) -> BackendResult<TomlDocumentNode> {
-    // TOML does not add format-specific post-parse validation yet. Keep the
-    // validated entry point aligned with the other backends so callers can rely
-    // on one API shape as backend-specific validation rules are introduced.
-    parse_template_with_profile(template, profile)
+    let document = parse_template_with_profile(template, profile)?;
+    validate_table_structure(&document)?;
+    Ok(document)
 }
 
 pub fn parse_validated_template(template: &TemplateInput) -> BackendResult<TomlDocumentNode> {
