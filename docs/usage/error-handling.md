@@ -17,7 +17,7 @@ All backends share the same error hierarchy from `tstring-bindings`:
 ```
 TemplateError
 ├── TemplateParseError       — template syntax is invalid
-├── TemplateSemanticError    — valid syntax but invalid semantics (e.g., wrong key type)
+├── TemplateSemanticError    — valid syntax but invalid semantics (e.g., a duplicate TOML or YAML key)
 └── UnrepresentableValueError — Python value can't be represented in the target format
 ```
 
@@ -44,7 +44,7 @@ from json_tstring import render_text
 
 key = 42
 render_text(t'{{{key}: "value"}}')
-# => TemplateSemanticError
+# => UnrepresentableValueError
 ```
 
 JSON keys must be strings. T-strings enforce this at render time.

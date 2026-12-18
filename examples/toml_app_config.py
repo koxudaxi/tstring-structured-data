@@ -27,7 +27,7 @@ office_hours = {office_hours}
 welcome = """Welcome {owner}
 Running in {environment}
 Region {region}"""
-release_label = {service_name}-{environment}
+release_label = "{service_name}-{environment}"
 
 [services.{service_name}.labels]
 {region} = {environment}
@@ -48,8 +48,8 @@ schedule = {retries}
             "The multiline welcome message starts life as a readable TOML string.",
             "datetime, date, and time values render as TOML-native literals.",
             (
-                "Bare scalar assembly such as {service_name}-{environment} "
-                "becomes a string."
+                'String fragments such as "{service_name}-{environment}" '
+                "build one TOML string; TOML has no bare scalar assembly."
             ),
         ],
     )

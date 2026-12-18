@@ -161,7 +161,7 @@ TemplateError
 | Exception | When |
 |-----------|------|
 | `TemplateParseError` | Template syntax is invalid for the target format |
-| `TemplateSemanticError` | Valid syntax but invalid semantics (e.g., non-string JSON key) |
+| `TemplateSemanticError` | Valid syntax but invalid semantics (e.g., a duplicate TOML or YAML key) |
 | `UnrepresentableValueError` | Python value can't be represented in the target format |
 
 Errors carry `Diagnostic` objects with source spans and expression labels.

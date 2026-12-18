@@ -341,7 +341,7 @@ This example builds a TOML configuration with interpolated table headers, keys, 
 - The region is interpolated into a TOML key position: `{region} = {environment}`
 - The multiline welcome message starts life as a readable TOML string
 - `datetime`, `date`, and `time` values render as TOML-native literals
-- Bare scalar assembly like `{service_name}-{environment}` becomes a string
+- String fragments like `"{service_name}-{environment}"` build one TOML string. Unlike JSON, TOML has no bare scalar assembly, so an unquoted `{service_name}-{environment}` is rejected
 
 ## Interpolation contexts
 
@@ -499,7 +499,7 @@ All backends share the same error hierarchy from `tstring-bindings`:
 ```
 TemplateError
 ├── TemplateParseError       — template syntax is invalid
-├── TemplateSemanticError    — valid syntax but invalid semantics (e.g., wrong key type)
+├── TemplateSemanticError    — valid syntax but invalid semantics (e.g., a duplicate TOML or YAML key)
 └── UnrepresentableValueError — Python value can't be represented in the target format
 ```
 
@@ -526,7 +526,7 @@ from json_tstring import render_text
 
 key = 42
 render_text(t'{{{key}: "value"}}')
-# => TemplateSemanticError
+# => UnrepresentableValueError
 ```
 
 JSON keys must be strings. T-strings enforce this at render time.
@@ -1234,7 +1234,7 @@ TemplateError
 | Exception | When |
 |-----------|------|
 | `TemplateParseError` | Template syntax is invalid for the target format |
-| `TemplateSemanticError` | Valid syntax but invalid semantics (e.g., non-string JSON key) |
+| `TemplateSemanticError` | Valid syntax but invalid semantics (e.g., a duplicate TOML or YAML key) |
 | `UnrepresentableValueError` | Python value can't be represented in the target format |
 
 Errors carry `Diagnostic` objects with source spans and expression labels.
