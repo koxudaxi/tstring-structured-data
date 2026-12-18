@@ -16,7 +16,7 @@ This example builds a TOML configuration with interpolated table headers, keys, 
 - The region is interpolated into a TOML key position: `{region} = {environment}`
 - The multiline welcome message starts life as a readable TOML string
 - `datetime`, `date`, and `time` values render as TOML-native literals
-- Bare scalar assembly like `{service_name}-{environment}` becomes a string
+- String fragments like `"{service_name}-{environment}"` build one TOML string. Unlike JSON, TOML has no bare scalar assembly, so an unquoted `{service_name}-{environment}` is rejected
 
 ## Interpolation contexts
 

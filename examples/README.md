@@ -10,6 +10,10 @@ Runnable examples for the JSON, TOML, and YAML t-string backends.
 | `yaml_docker_compose.py` | YAML | Template-returning builder functions for reusable configs |
 | `json_validation_errors.py` | JSON | Error detection and injection safety (f-string vs t-string) |
 
+Each backend's test suite runs the examples whose names start with its format
+(`json_`, `toml_`, `yaml_`), so CI fails when an example breaks. Files that start
+with `_` are shared helpers. Give a new example one of these prefixes.
+
 ## How to run
 
 Requires Python 3.14 and `uv`.
