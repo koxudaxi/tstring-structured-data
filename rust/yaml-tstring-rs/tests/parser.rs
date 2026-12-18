@@ -305,6 +305,14 @@ fn yaml_parse_errors_explain_indentation_and_leftover_content() {
             "A YAML block sequence cannot start here; put each '- ' item on its own line.",
         ),
         (
+            "a:\n  - x\nb: [] junk\n",
+            "Unexpected trailing YAML content.",
+        ),
+        (
+            "a:\n  - x\n b: 1\n",
+            "Incorrect YAML indentation: this line is indented 1 space, between the enclosing levels 0 and 2; align it with one of them.",
+        ),
+        (
             "image: \"nginx\n",
             "Unterminated YAML double-quoted scalar.",
         ),

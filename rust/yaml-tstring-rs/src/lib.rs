@@ -188,9 +188,10 @@ pub struct YamlParser {
     index: usize,
     /// Block collections enclosing the current position, outermost first.
     open_blocks: Vec<YamlBlock>,
-    /// The line where the innermost block collection last stopped, with the
-    /// blocks that were open there. If no enclosing block takes that line
-    /// either, it explains why the line is left over.
+    /// Where the innermost block collection last stopped, with the blocks
+    /// that were open there. If parsing has not moved past that point when
+    /// content is left over, no enclosing block took the line, and these
+    /// blocks explain why.
     stopped_block: Option<(usize, Vec<YamlBlock>)>,
 }
 
@@ -285,20 +286,26 @@ impl YamlParser {
         self.open_blocks.push(YamlBlock { indent, kind });
     }
 
-    /// Closes the innermost block collection. When it stops at a line that
-    /// still has content, the deepest block to stop there records the open
-    /// blocks so a leftover line can be explained.
+    /// Closes the innermost block collection. When it stops before more
+    /// content, the deepest block to stop there records the open blocks so a
+    /// leftover line can be explained.
     fn leave_block(&mut self) {
-        let line_start = self.line_start_index(self.index);
-        if self.current_kind() != "eof"
-            && self
-                .stopped_block
-                .as_ref()
-                .is_none_or(|(line, _)| *line != line_start)
-        {
-            self.stopped_block = Some((line_start, self.open_blocks.clone()));
+        if self.current_kind() != "eof" && self.blocks_stopped_here().is_none() {
+            self.stopped_block = Some((self.index, self.open_blocks.clone()));
         }
         self.open_blocks.pop();
+    }
+
+    /// The blocks recorded by [`Self::leave_block`], if parsing has consumed
+    /// only spaces or tabs since then.
+    fn blocks_stopped_here(&self) -> Option<&[YamlBlock]> {
+        let (index, blocks) = self.stopped_block.as_ref()?;
+        let moved_past = self.items.get(*index..self.index).is_none_or(|items| {
+            items
+                .iter()
+                .any(|item| !matches!(item.char(), Some(' ' | '\t')))
+        });
+        (!moved_past).then_some(blocks.as_slice())
     }
 
     fn line_start_index(&self, mut probe: usize) -> usize {
@@ -324,15 +331,14 @@ impl YamlParser {
                 "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
             );
         }
-        let line_start = self.line_start_index(self.index);
-        let Some((line, blocks)) = &self.stopped_block else {
+        let Some(blocks) = self.blocks_stopped_here() else {
             return self.error("Unexpected trailing YAML content.");
         };
-        let blank_line = self.items[line_start..]
+        let blank_line = self.items[self.line_start_index(self.index)..]
             .iter()
             .take_while(|item| item.char() != Some('\n'))
             .all(|item| matches!(item.char(), Some(' ' | '\t' | '\r')));
-        if *line != line_start || blank_line {
+        if blank_line {
             return self.error("Unexpected trailing YAML content.");
         }
         if let Some(innermost) = blocks.last()
