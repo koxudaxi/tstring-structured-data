@@ -4,6 +4,56 @@ All notable changes to this project are documented in this file.
 This changelog is automatically generated from GitHub Releases.
 
 ---
+## [0.4.0](https://github.com/koxudaxi/tstring-structured-data/releases/tag/0.4.0) - 2026-12-18
+
+## Breaking Changes
+
+### Template String Parsing Changes
+* Duplicate YAML mapping keys now raise errors - Templates containing duplicate keys (whether literal, from interpolations, or from interpolated `dict` values) now raise `TemplateSemanticError` instead of silently using the last value. Keys are compared as YAML nodes: `a` and `"a"` are the same key, while `1`, `1.0`, `true` and `"1"` are different. Aliases resolve to their anchored node for comparison. This includes merge keys (`<<`), which may now only appear once per mapping. (#54)
+```python
+# Previously worked, now raises TemplateSemanticError
+key = "a"
+render_data(t"a: 1\n{key}: 2\n")  # Duplicate key "a"
+
+# Merge keys also affected
+render_data(Template("b: &b {x: 1}\nc: &c {y: 2}\nd:\n  <<: *b\n  <<: *c\n"))
+```
+* Trailing colon recognized as mapping indicator - A `:` at the end of YAML input is now a mapping indicator that gives a key with a null value. `x:` used to give the string `"x:"`, and `a: 1\nb:` used to raise `TemplateParseError`. (#54)
+```python
+# Now produces {"a": 1, "b": None}
+render_data(Template("a: 1\nb:"))
+
+# Now produces {"x": None}
+render_data(Template("x:"))
+```
+* Flow `?` is now an indicator only before a separator - In flow collections, `?` is now only recognized as the explicit-key indicator when followed by a space, tab, line break, EOF, or flow indicator (`[`, `]`, `{`, `}`). Previously `{?x: 1}` was parsed as `{"x": 1}`, now it correctly parses as `{"?x": 1}` per YAML spec (yaml-test-suite 652Z). Templates using `?` at the start of flow mapping keys without a following space will now produce different data. (#57)
+
+* JSON values need a separator - An interpolation followed by more text without a `,` or a closing bracket was joined into one string: `[{x} 2]` gave `["1 2"]`, `{"a": {x} 2}` gave `{"a": "1 2"}` and `{x} 2` gave `"1 2"`. These now raise `TemplateParseError`. (#51)
+* YAML block mappings cannot start on their parent key's line - `a: b:` gave `{"a": "b:"}` and now raises `TemplateParseError`, as the YAML spec requires. (#51)
+* Empty YAML block sequence entries are null - `-\n- a` gave `[["a"]]` and now gives `[None, "a"]`. (#56)
+
+### Generated Output Changes
+* Tagged empty nodes render as properties only - Empty nodes with tags now render without `null` text. For example, `- !!str` now reads as the empty string `""` instead of `"null"`, and renders back as `- !!str` instead of `- !!str null`. This follows yaml-test-suite FH7J and WZ62. (#57)
+* Flow keys with only a tag or anchor stay empty - A flow key written as only a tag or anchor renders as `{ !!str : b }` instead of `{ !!str null: b }`. (#57)
+* Floating-point values in collections preserve float representation - Floats nested inside mappings, sequences, or other collections now render with `.0` for whole numbers (`1.0` instead of `1`), preserving float type through YAML round-trips. Large floats and negative zero (`-0.0`) are also preserved. (#57)
+
+## What's Changed
+* Align 0.3.1 package versions by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/50
+* Build macOS arm64 wheels on macos-15 runners by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/52
+* Name the mistake in JSON, TOML and YAML parse errors by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/51
+* Reject duplicate YAML keys and read a trailing ':' as a mapping by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/54
+* Fix the TOML example and run the examples in the test suites by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/55
+* Read empty YAML block entries as empty nodes and lint the examples by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/56
+* Follow the YAML spec for flow '?', tagged empty nodes and nested floats by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/57
+* Let the release draft be replayed for merges whose run did not start by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/58
+* Align 0.4.0 package versions by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/59
+* Replay the release draft for stacked PRs by @koxudaxi in https://github.com/koxudaxi/tstring-structured-data/pull/60
+
+
+**Full Changelog**: https://github.com/koxudaxi/tstring-structured-data/compare/0.3.1...0.4.0
+
+---
+
 ## [0.3.1](https://github.com/koxudaxi/tstring-structured-data/releases/tag/0.3.1) - 2026-07-07
 
 ## What's Changed
