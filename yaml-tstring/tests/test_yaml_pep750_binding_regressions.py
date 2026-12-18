@@ -149,6 +149,48 @@ def test_yaml_python_float_interpolations_preserve_float_shape() -> None:
     assert math.copysign(1.0, negative_zero_value) == -1.0
 
 
+def test_yaml_python_floats_in_collections_preserve_float_shape() -> None:
+    mapping = {1.0: "key", "values": [1.0, 1e20, -0.0]}
+    items = [{"value": 2.0}]
+
+    result = render_result(t"mapping: {mapping}\nitems: [{items}]\n")
+
+    assert result.text == (
+        "mapping:\n"
+        '  1.0: "key"\n'
+        '  "values":\n'
+        "    - 1.0\n"
+        "    - 100000000000000000000.0\n"
+        "    - -0.0\n"
+        'items: [ [ { "value": 2.0 } ] ]'
+    )
+    expected = {
+        "mapping": {1.0: "key", "values": [1.0, 1e20, -0.0]},
+        "items": [[{"value": 2.0}]],
+    }
+    assert result.data == expected
+    assert render_data(Template(result.text)) == expected
+
+    values = [1.0, 1e20, -0.0]
+    reparsed = render_data(Template(render_text(t"{values}")))
+    assert isinstance(reparsed, list)
+    assert [type(value) for value in reparsed] == [float, float, float]
+    negative_zero = reparsed[2]
+    assert isinstance(negative_zero, float)
+    assert math.copysign(1.0, negative_zero) == -1.0
+
+
+def test_yaml_python_float_under_a_str_tag_is_the_text_it_is_written_as() -> None:
+    value = 1.0
+    negative_zero = -0.0
+
+    result = render_result(t"a: !!str {value}\n!!str {negative_zero}: b\n")
+
+    assert result.text == "a: !!str 1.0\n? !!str -0.0\n: b"
+    assert result.data == {"a": "1.0", "-0.0": "b"}
+    assert render_data(Template(result.text)) == result.data
+
+
 def test_yaml_plain_collection_interpolations_render_block_first_text() -> None:
     mapping = {"nested": [1, 2]}
     items = [1, 2]

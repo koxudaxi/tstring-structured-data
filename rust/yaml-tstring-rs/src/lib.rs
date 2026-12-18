@@ -6,7 +6,7 @@ use std::str::FromStr;
 use tstring_syntax::{
     BackendError, BackendResult, InterpolationTypeRequirement, NormalizedDocument, NormalizedEntry,
     NormalizedFloat, NormalizedKey, NormalizedKeyEntry, NormalizedStream, NormalizedValue,
-    SourcePosition, SourceSpan, StreamItem, TemplateInput,
+    SourcePosition, SourceSpan, StreamItem, TemplateInput, finite_float_string,
 };
 
 mod materialize;
@@ -496,7 +496,7 @@ impl YamlParser {
         self.consume_line_start_tabs()?;
         if self.current_kind() == "eof" || self.current_line_indent() < indent {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
         self.consume_indent(indent)?;
@@ -520,7 +520,7 @@ impl YamlParser {
             if has_nested_value {
                 self.parse_block_node(next_indent)?
             } else {
-                YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+                YamlValueNode::Scalar(YamlScalarNode::Plain(empty_plain_scalar()))
             }
         } else {
             self.parse_inline_value(None, indent, false)?
@@ -942,7 +942,7 @@ impl YamlParser {
         self.consume_line_start_tabs()?;
         if self.current_kind() == "eof" {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
         let next_indent = self.current_line_indent();
@@ -955,7 +955,7 @@ impl YamlParser {
         }
         if next_indent <= indent {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
         self.parse_block_node(next_indent)
@@ -1093,14 +1093,14 @@ impl YamlParser {
             || (self.is_line_start() && self.current_line_indent() < indent)
         {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
 
         self.consume_indent(indent)?;
         if self.current_char() != Some(':') {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
 
@@ -1350,40 +1350,34 @@ impl YamlParser {
 
     fn parse_flow_sequence_item(&mut self) -> BackendResult<YamlValueNode> {
         let entry_start = self.mark();
-        let explicit =
-            self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '[' | '{'));
-        // `?x` alone is a plain scalar, but `?x: v` is the pair `? x: v`, as
-        // in a flow mapping.
-        let question = !explicit && self.current_char() == Some('?');
-        let restart = (self.index, self.stopped_block.clone());
-        let mut key_value = if explicit {
+        let explicit = self.starts_flow_explicit_key();
+        let key_value = if explicit {
             self.parse_flow_explicit_key(&[':', ',', ']'])?
         } else {
             self.parse_inline_value(Some(&[':', ',', ']']), 0, false)?
         };
-        let mut saw_line_break = self.skip_flow_separation_with_breaks();
-        if question && self.current_char() == Some(':') {
-            (self.index, self.stopped_block) = restart;
-            key_value = self.parse_flow_explicit_key(&[':', ',', ']'])?;
-            saw_line_break = self.skip_flow_separation_with_breaks();
-        }
-        if self.current_char() != Some(':') {
-            if explicit {
-                return Err(self.error("Expected ':' in YAML template."));
-            }
+        let saw_line_break = self.skip_flow_separation_with_breaks();
+        let has_value = self.current_char() == Some(':');
+        if !has_value && !explicit {
             return Ok(key_value);
         }
-        if saw_line_break {
+        if has_value && saw_line_break {
             return Err(self.error("Expected ':' in YAML template."));
         }
 
+        // An entry with a key is a single-pair mapping; `? key` alone has an
+        // empty value.
         let key = self.classify_key_value(entry_start.clone(), key_value);
-        self.parse_key_value_separator()?;
-        self.skip_flow_separation();
-        let value = if matches!(self.current_char(), Some(',' | ']')) {
-            YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+        let value = if has_value {
+            self.parse_key_value_separator()?;
+            self.skip_flow_separation();
+            if matches!(self.current_char(), Some(',' | ']')) {
+                YamlValueNode::Scalar(YamlScalarNode::Plain(empty_plain_scalar()))
+            } else {
+                self.parse_inline_value(Some(&[',', ']']), 0, false)?
+            }
         } else {
-            self.parse_inline_value(Some(&[',', ']']), 0, false)?
+            YamlValueNode::Scalar(YamlScalarNode::Plain(empty_plain_scalar()))
         };
         let pair_span = self.span_from(entry_start);
         Ok(YamlValueNode::Mapping(YamlMappingNode {
@@ -1422,12 +1416,12 @@ impl YamlParser {
                 {
                     return Err(self.error("Expected ':' in YAML template."));
                 }
-                YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+                YamlValueNode::Scalar(YamlScalarNode::Plain(empty_plain_scalar()))
             } else {
                 self.parse_key_value_separator()?;
                 self.skip_flow_separation();
                 if matches!(self.current_char(), Some(',' | '}')) {
-                    YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+                    YamlValueNode::Scalar(YamlScalarNode::Plain(empty_plain_scalar()))
                 } else {
                     self.parse_inline_value(Some(&[',', '}']), 0, false)?
                 }
@@ -1461,7 +1455,7 @@ impl YamlParser {
 
     fn parse_flow_key(&mut self) -> BackendResult<YamlKeyNode> {
         let start = self.mark();
-        let value = if self.current_char() == Some('?') {
+        let value = if self.starts_flow_explicit_key() {
             self.parse_flow_explicit_key(&[':', ',', '}'])?
         } else {
             self.parse_inline_value(Some(&[':', ',', '}']), 0, false)?
@@ -1469,18 +1463,27 @@ impl YamlParser {
         Ok(self.classify_key_value(start, value))
     }
 
-    /// The key after the explicit-key indicator `?` of a flow entry. In flow
-    /// collections `?` at the start of a key is always the indicator, so
-    /// `{?x: 1}` is `{? x: 1}`; with no key after it the key is null.
+    /// Whether the current `?` of a flow entry is the explicit-key indicator:
+    /// it is when a space, a tab, a line break, the end of the input or a
+    /// flow indicator follows it. Otherwise it starts a plain scalar, so the
+    /// key of `{?x: 1}` is `?x`.
+    fn starts_flow_explicit_key(&self) -> bool {
+        self.current_char() == Some('?')
+            && (self.separates_indicator_at(self.index + 1)
+                || matches!(self.peek_char(1), Some(',' | '[' | ']' | '{' | '}')))
+    }
+
+    /// The key after the explicit-key indicator `?` of a flow entry; with no
+    /// key after it the key is empty.
     fn parse_flow_explicit_key(&mut self, stop_chars: &[char]) -> BackendResult<YamlValueNode> {
         self.consume_char('?')?;
-        self.skip_inline_spaces();
+        self.skip_flow_separation();
         if self
             .current_char()
             .is_some_and(|ch| stop_chars.contains(&ch) || matches!(ch, ']' | '}'))
         {
             return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                null_plain_scalar(),
+                empty_plain_scalar(),
             )));
         }
         self.parse_inline_value(Some(stop_chars), 0, false)
@@ -2453,6 +2456,8 @@ struct RenderedYamlValue {
     text: String,
     layout: RenderedLayout,
     empty_collection: bool,
+    /// The text is only the tag or anchor of an empty node.
+    properties_only: bool,
 }
 
 impl RenderedYamlValue {
@@ -2461,6 +2466,7 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Inline,
             empty_collection: false,
+            properties_only: false,
         }
     }
 
@@ -2469,6 +2475,7 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Block,
             empty_collection: false,
+            properties_only: false,
         }
     }
 
@@ -2477,8 +2484,25 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Flow,
             empty_collection,
+            properties_only: false,
         }
     }
+}
+
+/// The text of an empty plain scalar: `null`, or nothing when the node has a
+/// tag, under which `null` would be other content (`!!str null` is the
+/// string "null").
+#[must_use]
+pub fn empty_plain_scalar_text(tagged: bool) -> &'static str {
+    if tagged { "" } else { "null" }
+}
+
+/// The separator between a flow mapping key and its value. A key written as
+/// only a tag or anchor needs a space before the `:`, which a tag would
+/// otherwise take as part of its name.
+#[must_use]
+pub fn flow_key_separator(properties_only: bool) -> &'static str {
+    if properties_only { " :" } else { ":" }
 }
 
 fn format_yaml_stream(template: &TemplateInput, stream: &YamlStreamNode) -> BackendResult<String> {
@@ -2527,7 +2551,12 @@ fn format_yaml_value(
                 prefix.push('&');
                 prefix.push_str(&assemble_yaml_chunks(template, &anchor.chunks, true)?);
             }
-            let rendered = format_yaml_value(template, node.value.as_ref(), indent, context)?;
+            let rendered = match node.value.as_ref() {
+                YamlValueNode::Scalar(YamlScalarNode::Plain(plain)) => RenderedYamlValue::inline(
+                    format_yaml_plain_scalar(template, plain, node.tag.is_some())?,
+                ),
+                inner => format_yaml_value(template, inner, indent, context)?,
+            };
             if prefix.is_empty() {
                 Ok(rendered)
             } else {
@@ -2555,7 +2584,7 @@ fn format_yaml_value(
             )))
         }
         YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => Ok(RenderedYamlValue::inline(
-            format_yaml_plain_scalar(template, node)?,
+            format_yaml_plain_scalar(template, node, false)?,
         )),
     }
 }
@@ -2572,18 +2601,21 @@ fn format_yaml_mapping(
             let rendered_key = match &entry.key.value {
                 YamlKeyValue::Complex(key) => {
                     format_yaml_value(template, key, indent, CollectionRenderContext::FlowRequired)?
-                        .text
                 }
-                _ => format_yaml_key(template, &entry.key)?,
+                _ => RenderedYamlValue::inline(format_yaml_key(template, &entry.key)?),
             };
-            let rendered_key = normalize_flow_key_text(rendered_key);
             let rendered_value = format_yaml_value(
                 template,
                 &entry.value,
                 indent,
                 CollectionRenderContext::FlowRequired,
             )?;
-            entries.push(format!("{rendered_key}: {}", rendered_value.text));
+            entries.push(format!(
+                "{}{} {}",
+                rendered_key.text,
+                flow_key_separator(rendered_key.properties_only),
+                rendered_value.text
+            ));
         }
         return Ok(RenderedYamlValue::flow(
             format!("{{ {} }}", entries.join(", ")),
@@ -2690,7 +2722,7 @@ fn format_yaml_key(template: &TemplateInput, node: &YamlKeyNode) -> BackendResul
             assemble_yaml_chunks(template, &value.chunks, false)?.replace('\'', "''")
         )),
         YamlKeyValue::Scalar(YamlScalarNode::Plain(value)) => {
-            format_yaml_plain_scalar(template, value)
+            format_yaml_plain_scalar(template, value, false)
         }
         YamlKeyValue::Scalar(YamlScalarNode::Alias(node)) => Ok(format!(
             "*{}",
@@ -2706,15 +2738,17 @@ fn format_yaml_key(template: &TemplateInput, node: &YamlKeyNode) -> BackendResul
     }
 }
 
+/// A plain scalar, of a node with a tag if `tagged`.
 fn format_yaml_plain_scalar(
     template: &TemplateInput,
     node: &YamlPlainScalarNode,
+    tagged: bool,
 ) -> BackendResult<String> {
     let text = assemble_yaml_chunks(template, &node.chunks, false)?
         .trim()
         .to_owned();
     if text.is_empty() {
-        return Ok("null".to_owned());
+        return Ok(empty_plain_scalar_text(tagged).to_owned());
     }
     if text.contains('\n') {
         return Ok(serde_json::to_string(&text).unwrap());
@@ -2792,17 +2826,25 @@ fn assemble_yaml_chunks(
 }
 
 fn apply_rendered_prefix(prefix: String, rendered: RenderedYamlValue) -> RenderedYamlValue {
+    if rendered.text.is_empty() {
+        return RenderedYamlValue {
+            properties_only: true,
+            ..RenderedYamlValue::inline(prefix)
+        };
+    }
     if rendered.layout == RenderedLayout::Block {
         return RenderedYamlValue {
             text: format!("{prefix}\n{}", rendered.text),
             layout: RenderedLayout::Block,
             empty_collection: rendered.empty_collection,
+            properties_only: false,
         };
     }
     RenderedYamlValue {
         text: format!("{prefix} {}", rendered.text),
         layout: rendered.layout,
         empty_collection: rendered.empty_collection,
+        properties_only: false,
     }
 }
 
@@ -2838,17 +2880,6 @@ fn push_yaml_section(output: &mut String, section: String) {
         output.push('\n');
     }
     output.push_str(&section);
-}
-
-/// The text of a flow mapping key. In a flow collection `?` at the start of
-/// a key is the explicit-key indicator, so a key whose text starts with `?`
-/// is written after one: `?x` is `? ?x`.
-#[must_use]
-pub fn normalize_flow_key_text(rendered_key: String) -> String {
-    if rendered_key.starts_with('?') {
-        return format!("? {rendered_key}");
-    }
-    rendered_key
 }
 
 fn interpolation_raw_source(
@@ -2915,12 +2946,7 @@ fn normalize_representation_value(
     style: ScalarStyle,
     tag: Option<&Tag>,
 ) -> BackendResult<NormalizedValue> {
-    let parsed = ScalarOwned::parse_from_cow_and_metadata(
-        Cow::Borrowed(value),
-        style,
-        tag.map(Cow::Borrowed).as_ref(),
-    )
-    .ok_or_else(|| {
+    let parsed = resolve_scalar(value, style, tag).ok_or_else(|| {
         BackendError::semantic(format!(
             "Rendered YAML representation {value:?} could not be normalized with the active tag/schema."
         ))
@@ -3089,12 +3115,7 @@ fn normalize_representation_key(
     style: ScalarStyle,
     tag: Option<&Tag>,
 ) -> BackendResult<NormalizedKey> {
-    let parsed = ScalarOwned::parse_from_cow_and_metadata(
-        Cow::Borrowed(value),
-        style,
-        tag.map(Cow::Borrowed).as_ref(),
-    )
-    .ok_or_else(|| {
+    let parsed = resolve_scalar(value, style, tag).ok_or_else(|| {
         BackendError::semantic(format!(
             "Rendered YAML key representation {value:?} could not be normalized with the active tag/schema."
         ))
@@ -3166,11 +3187,14 @@ fn normalize_core_tagged_scalar_value(
         return Ok(None);
     }
     if is_empty_tagged_scalar(value) {
-        return Ok(match suffix {
-            "null" => Some(NormalizedValue::Null),
-            "str" => Some(NormalizedValue::String(String::new())),
-            _ => None,
-        });
+        match suffix {
+            "null" => return Ok(Some(NormalizedValue::Null)),
+            "str" => return Ok(Some(NormalizedValue::String(String::new()))),
+            // An empty scalar is no int, float or bool, so its text is
+            // checked below like any other.
+            _ if !matches!(value, YamlOwned::Value(ScalarOwned::Null)) => {}
+            _ => return Ok(None),
+        }
     }
     let Some(text) = scalar_text_for_core_tagged_value(value) else {
         return Ok(None);
@@ -3197,11 +3221,14 @@ fn normalize_core_tagged_scalar_key(
         return Ok(None);
     }
     if is_empty_tagged_scalar(value) {
-        return Ok(match suffix {
-            "null" => Some(NormalizedKey::Null),
-            "str" => Some(NormalizedKey::String(String::new())),
-            _ => None,
-        });
+        match suffix {
+            "null" => return Ok(Some(NormalizedKey::Null)),
+            "str" => return Ok(Some(NormalizedKey::String(String::new()))),
+            // An empty scalar is no int, float or bool, so its text is
+            // checked below like any other.
+            _ if !matches!(value, YamlOwned::Value(ScalarOwned::Null)) => {}
+            _ => return Ok(None),
+        }
     }
     let Some(text) = scalar_text_for_core_tagged_value(value) else {
         return Ok(None);
@@ -3233,7 +3260,7 @@ fn scalar_text_for_tagged_value(value: &YamlOwned) -> Option<Cow<'_, str>> {
         }
         YamlOwned::Value(ScalarOwned::Integer(value)) => Some(Cow::Owned(value.to_string())),
         YamlOwned::Value(ScalarOwned::FloatingPoint(value)) => {
-            Some(Cow::Owned(value.into_inner().to_string()))
+            Some(Cow::Owned(finite_float_string(value.into_inner())))
         }
         YamlOwned::Value(ScalarOwned::String(value)) => Some(Cow::Borrowed(value.as_str())),
         YamlOwned::Tagged(_, value) => scalar_text_for_tagged_value(value),
@@ -3250,6 +3277,23 @@ fn scalar_text_for_core_tagged_value(value: &YamlOwned) -> Option<Cow<'_, str>> 
         YamlOwned::Tagged(_, value) => scalar_text_for_core_tagged_value(value),
         other => scalar_text_for_tagged_value(other),
     }
+}
+
+/// The value of the scalar `text`, written in `style` with `tag` if it has
+/// one, under the core schema. An empty plain scalar without a tag is null.
+pub(crate) fn resolve_scalar(
+    text: &str,
+    style: ScalarStyle,
+    tag: Option<&Tag>,
+) -> Option<ScalarOwned> {
+    if style == ScalarStyle::Plain && text.is_empty() && tag.is_none() {
+        return Some(ScalarOwned::Null);
+    }
+    ScalarOwned::parse_from_cow_and_metadata(
+        Cow::Borrowed(text),
+        style,
+        tag.map(Cow::Borrowed).as_ref(),
+    )
 }
 
 fn is_empty_tagged_scalar(value: &YamlOwned) -> bool {
@@ -3377,16 +3421,8 @@ fn wrap_decorators(
     }
 }
 
-fn null_plain_scalar() -> YamlPlainScalarNode {
-    YamlPlainScalarNode {
-        span: SourceSpan::point(0, 0),
-        chunks: vec![YamlChunk::Text(YamlTextChunkNode {
-            span: SourceSpan::point(0, 0),
-            value: "null".to_owned(),
-        })],
-    }
-}
-
+/// The empty node: a plain scalar with no text. It is null unless it has a
+/// tag (`!!str` makes it the empty string).
 fn empty_plain_scalar() -> YamlPlainScalarNode {
     YamlPlainScalarNode {
         span: SourceSpan::point(0, 0),

@@ -16,7 +16,7 @@ use tstring_syntax::{BackendError, BackendResult, SourceSpan};
 use crate::{
     YamlBlockScalarNode, YamlChunk, YamlDecoratedNode, YamlInterpolationNode, YamlKeyNode,
     YamlKeyValue, YamlMappingNode, YamlScalarNode, YamlSequenceNode, YamlTagNode, YamlValueNode,
-    canonical_core_tag_handle, is_empty_tagged_scalar, is_merge_key,
+    canonical_core_tag_handle, is_empty_tagged_scalar, is_merge_key, resolve_scalar,
     scalar_text_for_core_tagged_value, scalar_text_for_tagged_value,
 };
 
@@ -730,21 +730,13 @@ fn tagged_scalar_node(
 }
 
 fn scalar_value(text: String, style: ScalarStyle, tag: Option<&Tag>) -> YamlOwned {
-    if style == ScalarStyle::Plain && text.is_empty() && tag.is_none() {
-        return YamlOwned::Value(ScalarOwned::Null);
-    }
     match tag {
         Some(tag) if !tag.is_yaml_core_schema() => YamlOwned::Tagged(
             tag.clone(),
             Box::new(YamlOwned::Representation(text, style, None)),
         ),
         _ => YamlOwned::Value(
-            ScalarOwned::parse_from_cow_and_metadata(
-                Cow::Owned(text),
-                style,
-                tag.map(Cow::Borrowed).as_ref(),
-            )
-            .unwrap_or_else(|| ScalarOwned::String(String::new())),
+            resolve_scalar(&text, style, tag).unwrap_or_else(|| ScalarOwned::String(String::new())),
         ),
     }
 }

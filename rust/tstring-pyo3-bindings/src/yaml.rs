@@ -10,8 +10,9 @@ use tstring_yaml::{
     YamlAliasNode, YamlAnchorDefinition, YamlAnchoredNode, YamlChunk, YamlFragments,
     YamlInterpolationNode, YamlInterpolations, YamlKeyNode, YamlKeySource, YamlKeyValue,
     YamlMappingKeys, YamlMappingNode, YamlMaterializer, YamlPlainScalarNode, YamlProfile,
-    YamlScalarNode, YamlStreamNode, YamlValueNode, normalize_flow_key_text, parse_tag_directives,
-    payload_error, resolve_anchor_definition, scalar_node, yaml_chunks_have_interpolation,
+    YamlScalarNode, YamlStreamNode, YamlValueNode, empty_plain_scalar_text, flow_key_separator,
+    parse_tag_directives, payload_error, resolve_anchor_definition, scalar_node,
+    yaml_chunks_have_interpolation,
 };
 
 pub struct YamlRenderOutput {
@@ -336,6 +337,18 @@ impl<'t> ValidationContext<'t> {
 struct RenderedKey {
     text: String,
     node: YamlOwned,
+    /// The text is only the tag or anchor of an empty node.
+    properties_only: bool,
+}
+
+impl RenderedKey {
+    fn new(text: String, node: YamlOwned) -> Self {
+        Self {
+            text,
+            node,
+            properties_only: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -361,6 +374,8 @@ struct RenderedYamlValue {
     text: String,
     layout: RenderedLayout,
     empty_collection: bool,
+    /// The text is only the tag or anchor of an empty node.
+    properties_only: bool,
 }
 
 impl RenderedYamlValue {
@@ -369,6 +384,7 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Inline,
             empty_collection: false,
+            properties_only: false,
         }
     }
 
@@ -377,6 +393,7 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Block,
             empty_collection: false,
+            properties_only: false,
         }
     }
 
@@ -385,6 +402,7 @@ impl RenderedYamlValue {
             text,
             layout: RenderedLayout::Flow,
             empty_collection,
+            properties_only: false,
         }
     }
 }
@@ -728,6 +746,7 @@ struct PreparedDecoratedValue<'a> {
     inner: &'a YamlValueNode,
     anchor_name: Option<String>,
     prefix: String,
+    tagged: bool,
 }
 
 fn prepare_decorated_value<'a>(
@@ -739,8 +758,10 @@ fn prepare_decorated_value<'a>(
 ) -> BackendResult<PreparedDecoratedValue<'a>> {
     let mut prefix = String::new();
     let mut anchor_name = None;
+    let mut tagged = false;
 
     let inner = if let YamlValueNode::Decorated(node) = node {
+        tagged = node.tag.is_some();
         if let Some(tag) = &node.tag {
             let _ = tstring_yaml::materialize_tag(
                 &mut PyYamlFragments { py, prepared },
@@ -773,6 +794,7 @@ fn prepare_decorated_value<'a>(
         inner,
         anchor_name,
         prefix,
+        tagged,
     })
 }
 
@@ -831,6 +853,7 @@ fn validate_value_interpolation(
                 text: formatted,
                 layout: rendered_payload.layout,
                 empty_collection: rendered_payload.empty_collection,
+                properties_only: false,
             });
         }
         return Ok(RenderedYamlValue::inline(formatted));
@@ -1093,9 +1116,9 @@ fn render_value<'t>(
                 assemble_chunks(py, prepared, &node.chunks, false)?.replace('\'', "''")
             ))
         }
-        YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => {
-            RenderedYamlValue::inline(render_plain_scalar(py, prepared, node)?.into_text())
-        }
+        YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => RenderedYamlValue::inline(
+            render_plain_scalar(py, prepared, node)?.into_text(prepared_value.tagged),
+        ),
         YamlValueNode::Decorated(_) => {
             unreachable!("decorated values are unwrapped before rendering")
         }
@@ -1110,17 +1133,25 @@ fn render_value<'t>(
 }
 
 fn apply_rendered_prefix(prefix: String, rendered: RenderedYamlValue) -> RenderedYamlValue {
+    if rendered.text.is_empty() {
+        return RenderedYamlValue {
+            properties_only: true,
+            ..RenderedYamlValue::inline(prefix)
+        };
+    }
     if rendered.layout == RenderedLayout::Block {
         return RenderedYamlValue {
             text: format!("{prefix}\n{}", rendered.text),
             layout: RenderedLayout::Block,
             empty_collection: rendered.empty_collection,
+            properties_only: false,
         };
     }
     RenderedYamlValue {
         text: format!("{prefix} {}", rendered.text),
         layout: rendered.layout,
         empty_collection: rendered.empty_collection,
+        properties_only: false,
     }
 }
 
@@ -1141,7 +1172,6 @@ fn render_mapping<'t>(
         for entry in &node.entries {
             let key = render_key(py, prepared, profile, &entry.key, indent, validation, plan)?;
             keys.insert(key.node, Some(&entry.key.span))?;
-            let rendered_key = normalize_flow_key_text(key.text);
             let rendered_value = render_value(
                 py,
                 prepared,
@@ -1153,7 +1183,12 @@ fn render_mapping<'t>(
                 CollectionRenderContext::FlowRequired,
                 ValidationMode::Text,
             )?;
-            entries.push(format!("{}: {}", rendered_key, rendered_value.text));
+            entries.push(format!(
+                "{}{} {}",
+                key.text,
+                flow_key_separator(key.properties_only),
+                rendered_value.text
+            ));
         }
         return Ok(RenderedYamlValue::flow(
             format!("{{ {} }}", entries.join(", ")),
@@ -1300,40 +1335,40 @@ fn render_key<'t>(
             if let Some(formatted) =
                 prepared.formatted_text(py, value.interpolation_index, value.span.clone())?
             {
-                Ok(RenderedKey {
-                    text: serde_json::to_string(&formatted).unwrap(),
-                    node: YamlOwned::Value(ScalarOwned::String(formatted)),
-                })
+                Ok(RenderedKey::new(
+                    serde_json::to_string(&formatted).unwrap(),
+                    YamlOwned::Value(ScalarOwned::String(formatted)),
+                ))
             } else {
                 let (text, node) = prepared.python_key(py, value)?;
-                Ok(RenderedKey { text, node })
+                Ok(RenderedKey::new(text, node))
             }
         }
         YamlKeyValue::Scalar(YamlScalarNode::DoubleQuoted(value)) => {
             let text = assemble_chunks(py, prepared, &value.chunks, false)?;
-            Ok(RenderedKey {
-                text: serde_json::to_string(&text).unwrap(),
-                node: scalar_node(
+            Ok(RenderedKey::new(
+                serde_json::to_string(&text).unwrap(),
+                scalar_node(
                     text,
                     ScalarStyle::DoubleQuoted,
                     yaml_chunks_have_interpolation(&value.chunks),
                 ),
-            })
+            ))
         }
         YamlKeyValue::Scalar(YamlScalarNode::SingleQuoted(value)) => {
             let text = assemble_chunks(py, prepared, &value.chunks, false)?;
-            Ok(RenderedKey {
-                text: format!("'{}'", text.replace('\'', "''")),
-                node: scalar_node(
+            Ok(RenderedKey::new(
+                format!("'{}'", text.replace('\'', "''")),
+                scalar_node(
                     text,
                     ScalarStyle::SingleQuoted,
                     yaml_chunks_have_interpolation(&value.chunks),
                 ),
-            })
+            ))
         }
         YamlKeyValue::Scalar(YamlScalarNode::Plain(value)) => {
             let rendered = render_plain_scalar(py, prepared, value)?;
-            let text = rendered.text();
+            let text = rendered.text(false);
             let node = if rendered.quoted {
                 YamlOwned::Value(ScalarOwned::String(rendered.content))
             } else {
@@ -1345,7 +1380,7 @@ fn render_key<'t>(
                     rendered.has_interpolation,
                 )
             };
-            Ok(RenderedKey { text, node })
+            Ok(RenderedKey::new(text, node))
         }
         YamlKeyValue::Scalar(YamlScalarNode::Alias(alias)) => {
             let name = validate_alias_name(py, prepared, validation, alias)?;
@@ -1360,14 +1395,11 @@ fn render_key<'t>(
                     "Rendered YAML contains unknown anchor {name:?} during text validation."
                 ))
             })?;
-            Ok(RenderedKey {
-                text: format!("*{name}"),
-                node,
-            })
+            Ok(RenderedKey::new(format!("*{name}"), node))
         }
         YamlKeyValue::Complex(value) => {
             let visible = validation.definitions.len();
-            let text = render_value(
+            let rendered = render_value(
                 py,
                 prepared,
                 profile,
@@ -1377,8 +1409,7 @@ fn render_key<'t>(
                 plan,
                 CollectionRenderContext::FlowRequired,
                 ValidationMode::Text,
-            )?
-            .text;
+            )?;
             let node = YamlMaterializer::with_definitions(
                 &plan.directives,
                 &mut validation.definitions[..visible],
@@ -1387,7 +1418,10 @@ fn render_key<'t>(
                 &mut PyYamlInterpolations::new(py, prepared, profile, YamlOutput::Text),
                 value,
             )?;
-            Ok(RenderedKey { text, node })
+            Ok(RenderedKey {
+                properties_only: rendered.properties_only,
+                ..RenderedKey::new(rendered.text, node)
+            })
         }
         _ => Err(BackendError::semantic(
             "YAML keys must resolve to scalar values.",
@@ -1535,7 +1569,8 @@ fn render_owned_scalar(value: &ScalarOwned) -> String {
             }
         }
         ScalarOwned::Integer(value) => value.to_string(),
-        ScalarOwned::FloatingPoint(value) => value.into_inner().to_string(),
+        // The text that whole-value floats get, so a float stays a float.
+        ScalarOwned::FloatingPoint(value) => finite_float_string(value.into_inner()),
         ScalarOwned::String(value) => serde_json::to_string(value).unwrap(),
     }
 }
@@ -1549,9 +1584,10 @@ struct RenderedPlainScalar {
 }
 
 impl RenderedPlainScalar {
-    fn text(&self) -> String {
+    /// The text of the scalar, of a node with a tag if `tagged`.
+    fn text(&self, tagged: bool) -> String {
         if self.content.is_empty() {
-            "null".to_owned()
+            empty_plain_scalar_text(tagged).to_owned()
         } else if self.quoted {
             serde_json::to_string(&self.content).unwrap()
         } else {
@@ -1559,9 +1595,9 @@ impl RenderedPlainScalar {
         }
     }
 
-    fn into_text(self) -> String {
+    fn into_text(self, tagged: bool) -> String {
         if self.content.is_empty() || self.quoted {
-            self.text()
+            self.text(tagged)
         } else {
             self.content
         }

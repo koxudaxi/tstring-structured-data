@@ -616,8 +616,8 @@ def test_yaml_directives_streams_merge_keys_and_complex_keys() -> None:
             "quoted_null_key": {"": 1},
             "plain_question_mark_scalar": {"value": "?x"},
             "plain_colon_scalar_flow": {"value": ["a:b", "c:d"]},
-            "flow_mapping_plain_key_question": {"value": {"x": 1}},
-            "flow_mapping_plain_key_questions": {"value": {"x": 1, "y": 2}},
+            "flow_mapping_plain_key_question": {"value": {"?x": 1}},
+            "flow_mapping_plain_key_questions": {"value": {"?x": 1, "?y": 2}},
             "flow_hash_plain_mapping_value": {"value": {"a": "b#c"}},
             "flow_hash_plain_mapping_values": {"value": {"a": "b#c", "d": "e#f"}},
             "flow_hash_plain_scalars": {"value": ["a#b", "c#d"]},
@@ -1354,7 +1354,7 @@ def test_yaml_mapping_keys_must_be_unique() -> None:
         (t"b: &b {{x: 1}}\nc: &c {{y: 2}}\nd:\n  <<: *b\n  <<: *c\n", '"<<"'),
         (t'<<: {{x: 1}}\n!local "<<": {{y: 2}}\n', '"<<"'),
         (t"value: {payload!s}\n", '"a"'),
-        (Template("{?x: 1, x: 2}"), '"x"'),
+        (Template("{? x: 1, x: 2}"), '"x"'),
         (
             Template(
                 "%TAG !e! tag:example.com,2020:\n"
@@ -1382,8 +1382,28 @@ def test_yaml_mapping_keys_must_be_unique() -> None:
     }
     assert render_data(Template("<<: [{x: 1}, {y: 2}]\nx: 3\n")) == {"x": 3, "y": 2}
     assert render_data(Template('{"?x": 1, x: 2}')) == {"?x": 1, "x": 2}
-    assert render_data(Template("{?x, ??y: 1}")) == {"x": None, "?y": 1}
-    assert render_text(Template("{?x, ??y: 1}")) == "{ x: null, ? ?y: 1 }"
+
+
+def test_yaml_flow_question_mark_is_an_indicator_only_before_a_separator() -> None:
+    # `?` is the explicit-key indicator when a space, a line break, the end
+    # of the input or a flow indicator follows it; otherwise it starts a
+    # plain scalar (yaml-test-suite 652Z).
+    assert render_data(Template("{?x: 1, x: 2}")) == {"?x": 1, "x": 2}
+    assert render_text(Template("{?x: 1, x: 2}")) == "{ ?x: 1, x: 2 }"
+    assert render_data(Template("{ ?foo: bar,\nbar: 42\n}")) == {
+        "?foo": "bar",
+        "bar": 42,
+    }
+    assert render_data(Template("{?x, ? ?y: 1}")) == {"?x": None, "?y": 1}
+    assert render_text(Template("{?x, ? ?y: 1}")) == "{ ?x: null, ?y: 1 }"
+    assert render_data(Template("{?: 1, ?}")) == {"?": 1, None: None}
+    assert render_data(Template("[?x: 1, ?y, ? z, ? w: 2]")) == [
+        {"?x": 1},
+        "?y",
+        {"z": None},
+        {"w": 2},
+    ]
+    assert render_text(Template("[?x: 1, ?y, ? z]")) == "[ { ?x: 1 }, ?y, { z: null } ]"
 
 
 class _ChangingText:
@@ -1496,6 +1516,40 @@ def test_yaml_block_entry_with_nothing_more_indented_after_it_is_empty() -> None
     assert render_data(Template("?\n- a\n: 1")) == {("a",): 1}
     with pytest.raises(TemplateParseError, match="block sequence cannot start here"):
         render_data(Template("a: -"))
+
+
+def test_yaml_tagged_empty_node_is_the_empty_scalar_with_that_tag() -> None:
+    empty = ""
+
+    # yaml-test-suite FH7J and WZ62.
+    assert render_data(
+        Template("- !!str\n-\n  !!null : a\n  b: !!str\n- !!str : !!null\n")
+    ) == ["", {None: "a", "b": ""}, {"": None}]
+    assert render_data(Template("{\n  foo : !!str,\n  !!str : bar,\n}\n")) == {
+        "foo": "",
+        "": "bar",
+    }
+    assert render_data(Template("- !!str\n- !!null\n- !local\n")) == ["", None, None]
+
+    # A tagged empty node is written as its properties alone, because
+    # `!!str null` would be the string "null".
+    for template, text in (
+        (Template("- !!str\n- !!null"), "- !!str\n- !!null"),
+        (Template("a: !!str\nb: 1"), "a: !!str\nb: 1"),
+        (Template("[!!str]"), "[ !!str ]"),
+        (Template("{a: !!str, !!str : b}"), "{ a: !!str, !!str : b }"),
+        (Template("!!str : a"), "? !!str\n: a"),
+        (Template("- &x !!str\n- *x"), "- !!str &x\n- *x"),
+    ):
+        assert render_text(template) == text
+        assert render_data(Template(text)) == render_data(template)
+
+    assert render_text(t"- !!str {empty}") == '- !!str ""'
+    assert render_data(t"- !!str {empty}") == [""]
+    with pytest.raises(
+        TemplateSemanticError, match='representation "" could not be normalized'
+    ):
+        render_data(Template("a: !!int"))
 
 
 def test_yaml_requires_a_template_object() -> None:
