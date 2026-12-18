@@ -1,15 +1,16 @@
 use crate::{BoundTemplate, exact_integer_string, finite_float_string};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDict, PyList, PyTime, PyTuple};
-use saphyr::{LoadableYamlNode, MappingOwned, ScalarOwned, YamlOwned};
+use saphyr::{MappingOwned, ScalarOwned, YamlOwned};
 use saphyr_parser::{ScalarStyle, Tag};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use tstring_syntax::{BackendError, BackendResult, TemplateInput, TemplateSegment};
 use tstring_yaml::{
-    YamlAliasNode, YamlBlockScalarNode, YamlChunk, YamlInterpolationNode, YamlKeyNode,
-    YamlKeyValue, YamlMappingNode, YamlPlainScalarNode, YamlProfile, YamlScalarNode,
-    YamlStreamNode, YamlValueNode,
+    YamlAliasNode, YamlChunk, YamlFragments, YamlInterpolationNode, YamlInterpolations,
+    YamlKeyNode, YamlKeyValue, YamlMappingNode, YamlMaterializer, YamlPlainScalarNode, YamlProfile,
+    YamlScalarNode, YamlStreamNode, YamlValueNode, parse_tag_directives,
+    yaml_chunks_have_interpolation,
 };
 
 pub struct YamlRenderOutput {
@@ -147,6 +148,66 @@ impl<'a> YamlPreparedDocument<'a> {
     }
 }
 
+/// The interpolation text of a template being rendered.
+struct PyYamlFragments<'a, 'b, 'py> {
+    py: Python<'py>,
+    prepared: &'a mut YamlPreparedDocument<'b>,
+}
+
+impl YamlFragments for PyYamlFragments<'_, '_, '_> {
+    fn fragment(&mut self, chunk: &YamlInterpolationNode, metadata: bool) -> BackendResult<String> {
+        interpolation_fragment(self.py, self.prepared, chunk, metadata)
+    }
+}
+
+/// The interpolation values of a template being rendered, for
+/// [`YamlMaterializer`].
+struct PyYamlInterpolations<'a, 'b, 'py> {
+    fragments: PyYamlFragments<'a, 'b, 'py>,
+    profile: YamlProfile,
+}
+
+impl<'a, 'b, 'py> PyYamlInterpolations<'a, 'b, 'py> {
+    fn new(
+        py: Python<'py>,
+        prepared: &'a mut YamlPreparedDocument<'b>,
+        profile: YamlProfile,
+    ) -> Self {
+        Self {
+            fragments: PyYamlFragments { py, prepared },
+            profile,
+        }
+    }
+}
+
+impl YamlFragments for PyYamlInterpolations<'_, '_, '_> {
+    fn fragment(&mut self, chunk: &YamlInterpolationNode, metadata: bool) -> BackendResult<String> {
+        self.fragments.fragment(chunk, metadata)
+    }
+}
+
+impl YamlInterpolations for PyYamlInterpolations<'_, '_, '_> {
+    fn payload(&mut self, node: &YamlInterpolationNode) -> BackendResult<Option<YamlValueNode>> {
+        let PyYamlFragments { py, prepared } = &mut self.fragments;
+        let expression = prepared.template.expression_label(node.interpolation_index);
+        prepared.standalone_payload(
+            *py,
+            self.profile,
+            node.interpolation_index,
+            &expression,
+            &node.span,
+        )
+    }
+
+    fn value(&mut self, node: &YamlInterpolationNode, key: bool) -> BackendResult<YamlOwned> {
+        let PyYamlFragments { py, prepared } = &mut self.fragments;
+        let value = prepared
+            .template
+            .bind_value(*py, node.interpolation_index)?;
+        materialize_python_value(value, key, Some(node.span.clone()))
+    }
+}
+
 struct DocumentContextPlan {
     directives: HashMap<String, String>,
     validated_payload_sites: Vec<usize>,
@@ -224,7 +285,13 @@ pub fn render_document_text(
     node: &YamlStreamNode,
 ) -> BackendResult<String> {
     let mut prepared = YamlPreparedDocument::new(template);
-    let (text, _) = render_and_validate_stream(py, &mut prepared, profile, node)?;
+    let (text, plans) = render_and_validate_stream(py, &mut prepared, profile, node)?;
+    for (document, plan) in node.documents.iter().zip(plans.iter()) {
+        YamlMaterializer::new(&plan.directives).check_keys(
+            &mut PyYamlInterpolations::new(py, &mut prepared, profile),
+            &document.value,
+        )?;
+    }
     Ok(text)
 }
 
@@ -329,31 +396,6 @@ fn render_and_validate_stream(
     Ok((parts.join("\n"), plans))
 }
 
-struct MaterializeContext {
-    anchors: HashMap<String, YamlOwned>,
-}
-
-impl MaterializeContext {
-    fn new() -> Self {
-        Self {
-            anchors: HashMap::new(),
-        }
-    }
-
-    fn insert_anchor(&mut self, name: String, value: YamlOwned) -> BackendResult<()> {
-        self.anchors.insert(name, value);
-        Ok(())
-    }
-
-    fn resolve_alias(&self, name: &str) -> BackendResult<YamlOwned> {
-        self.anchors.get(name).cloned().ok_or_else(|| {
-            BackendError::semantic(format!(
-                "Rendered YAML contains unknown anchor {name:?} during data materialization."
-            ))
-        })
-    }
-}
-
 fn materialize_document_value(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
@@ -361,235 +403,8 @@ fn materialize_document_value(
     node: &YamlValueNode,
     plan: &DocumentContextPlan,
 ) -> BackendResult<YamlOwned> {
-    let mut context = MaterializeContext::new();
-    materialize_value(py, prepared, profile, node, &mut context, &plan.directives)
-}
-
-fn materialize_value(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &YamlValueNode,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    match node {
-        YamlValueNode::Decorated(node) => {
-            materialize_decorated_value(py, prepared, profile, node, context, directives)
-        }
-        YamlValueNode::Mapping(node) => {
-            materialize_mapping(py, prepared, profile, node, context, directives)
-        }
-        YamlValueNode::Sequence(node) => {
-            materialize_sequence(py, prepared, profile, node, context, directives)
-        }
-        YamlValueNode::Interpolation(node) => {
-            materialize_interpolation_value(py, prepared, profile, node, false, context, directives)
-        }
-        YamlValueNode::Scalar(YamlScalarNode::Alias(node)) => {
-            let name = assemble_chunks(py, prepared, &node.chunks, true)?;
-            context.resolve_alias(&name)
-        }
-        YamlValueNode::Scalar(YamlScalarNode::Block(node)) => {
-            materialize_block_scalar(py, prepared, node, 0)
-        }
-        YamlValueNode::Scalar(YamlScalarNode::DoubleQuoted(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::DoubleQuoted, None)
-        }
-        YamlValueNode::Scalar(YamlScalarNode::SingleQuoted(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::SingleQuoted, None)
-        }
-        YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::Plain, None)
-        }
-    }
-}
-
-fn materialize_decorated_value(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &tstring_yaml::YamlDecoratedNode,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    let tag = node
-        .tag
-        .as_ref()
-        .map(|tag| materialize_tag(py, prepared, tag, directives))
-        .transpose()?;
-    let value = match node.value.as_ref() {
-        YamlValueNode::Scalar(YamlScalarNode::Block(block)) => {
-            let value = materialize_block_scalar(py, prepared, block, 0)?;
-            if let Some(tag) = tag.clone() {
-                YamlOwned::Tagged(tag, Box::new(value))
-            } else {
-                value
-            }
-        }
-        YamlValueNode::Scalar(YamlScalarNode::DoubleQuoted(scalar)) => materialize_scalar(
-            py,
-            prepared,
-            &scalar.chunks,
-            ScalarStyle::DoubleQuoted,
-            tag.as_ref(),
-        )?,
-        YamlValueNode::Scalar(YamlScalarNode::SingleQuoted(scalar)) => materialize_scalar(
-            py,
-            prepared,
-            &scalar.chunks,
-            ScalarStyle::SingleQuoted,
-            tag.as_ref(),
-        )?,
-        YamlValueNode::Scalar(YamlScalarNode::Plain(scalar)) => materialize_scalar(
-            py,
-            prepared,
-            &scalar.chunks,
-            ScalarStyle::Plain,
-            tag.as_ref(),
-        )?,
-        inner => {
-            let value = materialize_value(py, prepared, profile, inner, context, directives)?;
-            if let Some(tag) = tag.clone() {
-                YamlOwned::Tagged(tag, Box::new(value))
-            } else {
-                value
-            }
-        }
-    };
-
-    if let Some(anchor) = &node.anchor {
-        let name = assemble_chunks(py, prepared, &anchor.chunks, true)?;
-        context.insert_anchor(name, value.clone())?;
-    }
-    Ok(value)
-}
-
-fn materialize_scalar(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    chunks: &[YamlChunk],
-    style: ScalarStyle,
-    tag: Option<&Tag>,
-) -> BackendResult<YamlOwned> {
-    let has_interpolation = yaml_chunks_have_interpolation(chunks);
-    let mut text = assemble_chunks(py, prepared, chunks, false)?;
-    match style {
-        ScalarStyle::Plain => {
-            text = normalize_plain_scalar_text(&text);
-            if has_interpolation && tag.is_none() {
-                return Ok(YamlOwned::Value(ScalarOwned::String(text)));
-            }
-        }
-        ScalarStyle::SingleQuoted => {
-            text = normalize_single_quoted_scalar_text(&text);
-        }
-        _ => {}
-    }
-    Ok(materialize_scalar_value(text, style, tag))
-}
-
-fn materialize_block_scalar(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    node: &YamlBlockScalarNode,
-    indent: usize,
-) -> BackendResult<YamlOwned> {
-    let rendered = render_block_scalar(py, prepared, node, indent.max(2))?;
-    let mut documents = YamlOwned::load_from_str(&rendered).map_err(|err| {
-        BackendError::semantic(format!(
-            "Rendered YAML block scalar could not be materialized for data output: {err}"
-        ))
-    })?;
-    Ok(documents.pop().unwrap_or(YamlOwned::BadValue))
-}
-
-fn materialize_mapping(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &YamlMappingNode,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    let mut mapping = MappingOwned::new();
-    for entry in &node.entries {
-        let key = materialize_key(py, prepared, profile, &entry.key, context, directives)?;
-        let value = materialize_value(py, prepared, profile, &entry.value, context, directives)?;
-        mapping.insert(key, value);
-    }
-    Ok(YamlOwned::Mapping(mapping))
-}
-
-fn materialize_sequence(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &tstring_yaml::YamlSequenceNode,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    node.items
-        .iter()
-        .map(|item| materialize_value(py, prepared, profile, item, context, directives))
-        .collect::<BackendResult<Vec<_>>>()
-        .map(YamlOwned::Sequence)
-}
-
-fn materialize_key(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &YamlKeyNode,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    match &node.value {
-        YamlKeyValue::Interpolation(value) => {
-            materialize_interpolation_value(py, prepared, profile, value, true, context, directives)
-        }
-        YamlKeyValue::Scalar(YamlScalarNode::Alias(node)) => {
-            let name = assemble_chunks(py, prepared, &node.chunks, true)?;
-            context.resolve_alias(&name)
-        }
-        YamlKeyValue::Scalar(YamlScalarNode::Block(node)) => {
-            materialize_block_scalar(py, prepared, node, 0)
-        }
-        YamlKeyValue::Scalar(YamlScalarNode::DoubleQuoted(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::DoubleQuoted, None)
-        }
-        YamlKeyValue::Scalar(YamlScalarNode::SingleQuoted(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::SingleQuoted, None)
-        }
-        YamlKeyValue::Scalar(YamlScalarNode::Plain(node)) => {
-            materialize_scalar(py, prepared, &node.chunks, ScalarStyle::Plain, None)
-        }
-        YamlKeyValue::Complex(value) => {
-            materialize_value(py, prepared, profile, value, context, directives)
-        }
-    }
-}
-
-fn materialize_interpolation_value(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    profile: YamlProfile,
-    node: &YamlInterpolationNode,
-    key_mode: bool,
-    context: &mut MaterializeContext,
-    directives: &HashMap<String, String>,
-) -> BackendResult<YamlOwned> {
-    if let Some(payload) = prepared.standalone_payload(
-        py,
-        profile,
-        node.interpolation_index,
-        &prepared.template.expression_label(node.interpolation_index),
-        &node.span,
-    )? {
-        return materialize_value(py, prepared, profile, &payload, context, directives);
-    }
-    let bound = prepared.template.bind_value(py, node.interpolation_index)?;
-    materialize_python_value(&bound, key_mode, Some(node.span.clone()))
+    YamlMaterializer::new(&plan.directives)
+        .value(&mut PyYamlInterpolations::new(py, prepared, profile), node)
 }
 
 fn materialize_python_value(
@@ -751,122 +566,11 @@ fn materialize_python_value(
     ))
 }
 
-fn materialize_scalar_value(text: String, style: ScalarStyle, tag: Option<&Tag>) -> YamlOwned {
-    if style == ScalarStyle::Plain && text.is_empty() && tag.is_none() {
-        return YamlOwned::Value(ScalarOwned::Null);
-    }
-    match tag {
-        Some(tag) if !tag.is_yaml_core_schema() => YamlOwned::Tagged(
-            tag.clone(),
-            Box::new(YamlOwned::Representation(text, style, None)),
-        ),
-        _ => YamlOwned::Value(
-            ScalarOwned::parse_from_cow_and_metadata(
-                Cow::Owned(text),
-                style,
-                tag.map(Cow::Borrowed).as_ref(),
-            )
-            .unwrap_or_else(|| ScalarOwned::String(String::new())),
-        ),
-    }
-}
-
-fn materialize_tag(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    tag: &tstring_yaml::YamlTagNode,
-    directives: &HashMap<String, String>,
-) -> BackendResult<Tag> {
-    let suffix = assemble_chunks(py, prepared, &tag.chunks, true)?;
-    let mut tag = parse_materialized_tag(&format!("!{suffix}"))?;
-    if let Some(prefix) = directives.get(&tag.handle) {
-        tag.handle = prefix.clone();
-    } else if !matches!(tag.handle.as_str(), "!" | "!!" | "tag:yaml.org,2002:") {
-        return Err(BackendError::semantic(format!(
-            "Rendered YAML uses undeclared tag handle {:?}.",
-            tag.handle
-        )));
-    }
-    Ok(tag)
-}
-
-fn parse_tag_directives(directives: &[String]) -> HashMap<String, String> {
-    let mut handles = HashMap::new();
-    for directive in directives {
-        let mut parts = directive.split_whitespace();
-        if parts.next() == Some("%TAG")
-            && let (Some(handle), Some(prefix)) = (parts.next(), parts.next())
-        {
-            handles.insert(handle.to_owned(), prefix.to_owned());
-        }
-    }
-    handles
-}
-
-fn parse_materialized_tag(tag: &str) -> BackendResult<Tag> {
-    if let Some(suffix) = tag.strip_prefix("tag:yaml.org,2002:") {
-        return Ok(Tag {
-            handle: "tag:yaml.org,2002:".to_owned(),
-            suffix: suffix.to_owned(),
-        });
-    }
-    if let Some(inner) = tag
-        .strip_prefix("!<")
-        .and_then(|value| value.strip_suffix('>'))
-    {
-        if let Some(suffix) = inner.strip_prefix("tag:yaml.org,2002:") {
-            return Ok(Tag {
-                handle: "tag:yaml.org,2002:".to_owned(),
-                suffix: suffix.to_owned(),
-            });
-        }
-        return Ok(Tag {
-            handle: "!".to_owned(),
-            suffix: inner.to_owned(),
-        });
-    }
-    if let Some(suffix) = tag.strip_prefix("!!") {
-        return Ok(Tag {
-            handle: "!!".to_owned(),
-            suffix: suffix.to_owned(),
-        });
-    }
-    if let Some(rest) = tag.strip_prefix('!') {
-        if let Some(separator) = rest.find('!') {
-            return Ok(Tag {
-                handle: format!("!{}!", &rest[..separator]),
-                suffix: rest[separator + 1..].to_owned(),
-            });
-        }
-        return Ok(Tag {
-            handle: "!".to_owned(),
-            suffix: rest.to_owned(),
-        });
-    }
-    Ok(Tag {
-        handle: "!".to_owned(),
-        suffix: tag.to_owned(),
-    })
-}
-
 fn formatted_yaml_document_structure_message(expression: &str) -> String {
     format!(
         "Interpolation {:?} produced unsupported YAML document-level structure.",
         expression
     )
-}
-
-fn normalize_plain_scalar_text(text: &str) -> String {
-    text.lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn yaml_chunks_have_interpolation(chunks: &[YamlChunk]) -> bool {
-    chunks
-        .iter()
-        .any(|chunk| matches!(chunk, YamlChunk::Interpolation(_)))
 }
 
 fn plain_scalar_fragment_needs_quotes(text: &str) -> bool {
@@ -908,41 +612,6 @@ fn plain_scalar_fragment_needs_quotes(text: &str) -> bool {
     )
 }
 
-fn normalize_single_quoted_scalar_text(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if !normalized.contains('\n') {
-        return normalized;
-    }
-    let lines = normalized.split('\n').collect::<Vec<_>>();
-    let mut folded = lines.first().copied().unwrap_or_default().to_owned();
-    let mut index = 1usize;
-
-    while index < lines.len() {
-        let mut breaks = 1usize;
-        while index < lines.len() - 1 && lines[index].trim_matches([' ', '\t']).is_empty() {
-            breaks += 1;
-            index += 1;
-        }
-
-        let next_line = lines[index].trim_matches([' ', '\t']);
-        trim_yaml_flow_folding_whitespace(&mut folded);
-        if breaks == 1 {
-            folded.push(' ');
-        } else {
-            folded.push_str(&"\n".repeat(breaks - 1));
-        }
-        folded.push_str(next_line);
-        index += 1;
-    }
-
-    folded
-}
-
-fn trim_yaml_flow_folding_whitespace(text: &mut String) {
-    let trimmed_len = text.trim_end_matches([' ', '\t']).len();
-    text.truncate(trimmed_len);
-}
-
 struct PreparedDecoratedValue<'a> {
     inner: &'a YamlValueNode,
     anchor_name: Option<String>,
@@ -961,7 +630,11 @@ fn prepare_decorated_value<'a>(
 
     let inner = if let YamlValueNode::Decorated(node) = node {
         if let Some(tag) = &node.tag {
-            let _ = materialize_tag(py, prepared, tag, directives)?;
+            let _ = tstring_yaml::materialize_tag(
+                &mut PyYamlFragments { py, prepared },
+                tag,
+                directives,
+            )?;
             let rendered_tag = assemble_chunks(py, prepared, &tag.chunks, true)?;
             if include_prefix {
                 prefix.push('!');
@@ -1278,9 +951,9 @@ fn render_value(
             let name = validate_alias_name(py, prepared, validation, node)?;
             RenderedYamlValue::inline(format!("*{name}"))
         }
-        YamlValueNode::Scalar(YamlScalarNode::Block(node)) => {
-            RenderedYamlValue::inline(render_block_scalar(py, prepared, node, indent)?)
-        }
+        YamlValueNode::Scalar(YamlScalarNode::Block(node)) => RenderedYamlValue::inline(
+            tstring_yaml::render_block_scalar(&mut PyYamlFragments { py, prepared }, node, indent)?,
+        ),
         YamlValueNode::Scalar(YamlScalarNode::DoubleQuoted(node)) => RenderedYamlValue::inline(
             serde_json::to_string(&assemble_chunks(py, prepared, &node.chunks, false)?).unwrap(),
         ),
@@ -1717,54 +1390,6 @@ fn render_owned_scalar(value: &ScalarOwned) -> String {
     }
 }
 
-fn render_block_scalar(
-    py: Python<'_>,
-    prepared: &mut YamlPreparedDocument<'_>,
-    node: &YamlBlockScalarNode,
-    indent: usize,
-) -> BackendResult<String> {
-    let mut header = node.style.clone();
-    if let Some(chomping) = &node.chomping {
-        header.push_str(chomping);
-    }
-    if let Some(indent_indicator) = node.indent_indicator {
-        header.push_str(&indent_indicator.to_string());
-    }
-    let content = assemble_chunks(py, prepared, &node.chunks, false)?;
-    if content.is_empty() {
-        return Ok(header);
-    }
-
-    let indentation_width = node
-        .indent_indicator
-        .map_or(indent, |indicator| indent.saturating_sub(2) + indicator);
-    let indentation = " ".repeat(indentation_width);
-    let trailing_breaks = content.chars().rev().take_while(|&ch| ch == '\n').count();
-    let body_content = content.trim_end_matches('\n');
-    let body = if body_content.is_empty() {
-        String::new()
-    } else {
-        body_content
-            .split('\n')
-            .map(|line| format!("{indentation}{line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let trailing = match node.chomping.as_deref() {
-        Some("-") => 0,
-        Some("+") => trailing_breaks.max(1),
-        _ => usize::from(!content.is_empty()),
-    };
-
-    let mut rendered = header;
-    rendered.push('\n');
-    rendered.push_str(&body);
-    for _ in 0..trailing {
-        rendered.push('\n');
-    }
-    Ok(rendered)
-}
-
 fn render_plain_scalar(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
@@ -1800,62 +1425,62 @@ fn assemble_chunks(
     chunks: &[YamlChunk],
     metadata: bool,
 ) -> BackendResult<String> {
-    let mut text = String::new();
-    for chunk in chunks {
-        match chunk {
-            YamlChunk::Text(chunk) => text.push_str(&chunk.value),
-            YamlChunk::Interpolation(chunk) => {
-                let fragment = if let Some(formatted) =
-                    prepared.formatted_text(py, chunk.interpolation_index, chunk.span.clone())?
-                {
-                    formatted
-                } else {
-                    let value = prepared
-                        .template
-                        .bind_value(py, chunk.interpolation_index)?;
-                    if let Ok(value) = value.extract::<String>() {
-                        value
-                    } else {
-                        value
-                            .str()
-                            .map_err(|err| {
-                                BackendError::unrepresentable_at(
-                                    "yaml.unrepresentable.fragment",
-                                    format!(
-                                        "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
-                                        expression(prepared.template, chunk)
-                                    ),
-                                    Some(chunk.span.clone()),
-                                )
-                            })?
-                            .extract::<String>()
-                            .map_err(|err| {
-                                BackendError::unrepresentable_at(
-                                    "yaml.unrepresentable.fragment",
-                                    format!(
-                                        "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
-                                        expression(prepared.template, chunk)
-                                    ),
-                                    Some(chunk.span.clone()),
-                                )
-                            })?
-                    }
-                };
-                if metadata && (fragment.is_empty() || fragment.chars().any(char::is_whitespace)) {
-                    return Err(BackendError::unrepresentable_at(
-                        "yaml.unrepresentable.metadata",
+    tstring_yaml::assemble_chunks(&mut PyYamlFragments { py, prepared }, chunks, metadata)
+}
+
+fn interpolation_fragment(
+    py: Python<'_>,
+    prepared: &mut YamlPreparedDocument<'_>,
+    chunk: &YamlInterpolationNode,
+    metadata: bool,
+) -> BackendResult<String> {
+    let fragment = if let Some(formatted) =
+        prepared.formatted_text(py, chunk.interpolation_index, chunk.span.clone())?
+    {
+        formatted
+    } else {
+        let value = prepared
+            .template
+            .bind_value(py, chunk.interpolation_index)?;
+        if let Ok(value) = value.extract::<String>() {
+            value
+        } else {
+            value
+                .str()
+                .map_err(|err| {
+                    BackendError::unrepresentable_at(
+                        "yaml.unrepresentable.fragment",
                         format!(
-                            "Interpolation {:?} could not be rendered as YAML metadata because it produced whitespace or an empty value.",
+                            "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
                             expression(prepared.template, chunk)
                         ),
                         Some(chunk.span.clone()),
-                    ));
-                }
-                text.push_str(&fragment);
-            }
+                    )
+                })?
+                .extract::<String>()
+                .map_err(|err| {
+                    BackendError::unrepresentable_at(
+                        "yaml.unrepresentable.fragment",
+                        format!(
+                            "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
+                            expression(prepared.template, chunk)
+                        ),
+                        Some(chunk.span.clone()),
+                    )
+                })?
         }
+    };
+    if metadata && (fragment.is_empty() || fragment.chars().any(char::is_whitespace)) {
+        return Err(BackendError::unrepresentable_at(
+            "yaml.unrepresentable.metadata",
+            format!(
+                "Interpolation {:?} could not be rendered as YAML metadata because it produced whitespace or an empty value.",
+                expression(prepared.template, chunk)
+            ),
+            Some(chunk.span.clone()),
+        ));
     }
-    Ok(text)
+    Ok(fragment)
 }
 
 fn render_python_value(

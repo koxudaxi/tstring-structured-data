@@ -1341,6 +1341,37 @@ def test_yaml_parse_errors_explain_indentation_mistakes() -> None:
         render_text(t'image: "nginx:{name}\n')
 
 
+def test_yaml_mapping_keys_must_be_unique() -> None:
+    key = "a"
+    one = 1
+    payload = "{a: 1, a: 2}"
+    duplicates = [
+        (t"a: 1\n{key}: 2\n", '"a"'),
+        (t"{key}: 1\n{key}: 2\n", '"a"'),
+        (t"{one}: a\n1: b\n", "1"),
+        (Template("a: &k key\n*k : 1\nkey: 2\n"), '"key"'),
+        (t"? [{one}, 2]\n: a\n? [1, 2]\n: b\n", "\\[1, 2\\]"),
+        (t"b: &b {{x: 1}}\nc: &c {{y: 2}}\nd:\n  <<: *b\n  <<: *c\n", '"<<"'),
+        (t"value: {payload!s}\n", '"a"'),
+    ]
+    for template, label in duplicates:
+        for render in (render_data, render_text, render_result):
+            with pytest.raises(
+                TemplateSemanticError,
+                match=f"Duplicate YAML mapping key {label} cannot appear",
+            ) as exc_info:
+                render(template)
+            assert exc_info.value.code == "tstring.semantic"
+            assert exc_info.value.span is not None
+
+    assert render_data(t"{one}: a\n'1': b\n1.5: c\n") == {1: "a", "1": "b", 1.5: "c"}
+    assert render_text(t"{one}: a\n'1': b\n") == "1: a\n'1': b"
+    assert render_data(t"b: &b {{x: 1}}\nd:\n  <<: *b\n  x: {one}\n") == {
+        "b": {"x": 1},
+        "d": {"x": 1},
+    }
+
+
 def test_yaml_requires_a_template_object() -> None:
     with pytest.raises(
         TypeError,

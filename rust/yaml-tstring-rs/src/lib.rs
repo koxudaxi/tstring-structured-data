@@ -1,11 +1,19 @@
 use saphyr::{ScalarOwned, YamlOwned};
 use saphyr_parser::{ScalarStyle, Tag};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::str::FromStr;
 use tstring_syntax::{
     BackendError, BackendResult, InterpolationTypeRequirement, NormalizedDocument, NormalizedEntry,
     NormalizedFloat, NormalizedKey, NormalizedKeyEntry, NormalizedStream, NormalizedValue,
     SourcePosition, SourceSpan, StreamItem, TemplateInput,
+};
+
+mod materialize;
+
+pub use materialize::{
+    YamlFragments, YamlInterpolations, YamlMappingKeys, YamlMaterializer, assemble_chunks,
+    materialize_tag, parse_tag_directives, render_block_scalar, yaml_chunks_have_interpolation,
 };
 
 const YAML_VALUE_PYTHON_TYPE: &str = "str | int | float | bool | None | datetime.date | datetime.time | datetime.datetime | list[object] | tuple[object, ...] | dict[object, object]";
@@ -2431,28 +2439,36 @@ fn spaces(count: usize) -> String {
 
 fn validate_template_stream(stream: &YamlStreamNode) -> BackendResult<()> {
     for document in &stream.documents {
-        validate_value_node(&document.value)?;
+        let directives = parse_tag_directives(&document.directives);
+        validate_value_node(&document.value, &directives)?;
     }
     Ok(())
 }
 
-fn validate_value_node(node: &YamlValueNode) -> BackendResult<()> {
+fn validate_value_node(
+    node: &YamlValueNode,
+    directives: &HashMap<String, String>,
+) -> BackendResult<()> {
     match node {
         YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => validate_plain_scalar_node(node),
         YamlValueNode::Mapping(node) => {
+            let mut keys = YamlMappingKeys::default();
             for entry in &node.entries {
-                validate_key_node(&entry.key)?;
-                validate_value_node(&entry.value)?;
+                validate_key_node(&entry.key, directives)?;
+                if let Some(key) = materialize::static_key(&entry.key, directives) {
+                    keys.insert(key, &entry.key.span)?;
+                }
+                validate_value_node(&entry.value, directives)?;
             }
             Ok(())
         }
         YamlValueNode::Sequence(node) => {
             for item in &node.items {
-                validate_value_node(item)?;
+                validate_value_node(item, directives)?;
             }
             Ok(())
         }
-        YamlValueNode::Decorated(node) => validate_value_node(&node.value),
+        YamlValueNode::Decorated(node) => validate_value_node(&node.value, directives),
         YamlValueNode::Interpolation(_)
         | YamlValueNode::Scalar(
             YamlScalarNode::DoubleQuoted(_)
@@ -2463,10 +2479,13 @@ fn validate_value_node(node: &YamlValueNode) -> BackendResult<()> {
     }
 }
 
-fn validate_key_node(node: &YamlKeyNode) -> BackendResult<()> {
+fn validate_key_node(
+    node: &YamlKeyNode,
+    directives: &HashMap<String, String>,
+) -> BackendResult<()> {
     match &node.value {
         YamlKeyValue::Scalar(YamlScalarNode::Plain(node)) => validate_plain_scalar_node(node),
-        YamlKeyValue::Complex(node) => validate_value_node(node),
+        YamlKeyValue::Complex(node) => validate_value_node(node, directives),
         YamlKeyValue::Interpolation(_)
         | YamlKeyValue::Scalar(
             YamlScalarNode::DoubleQuoted(_)
