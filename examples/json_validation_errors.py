@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from json_tstring import render_data, render_text
+from json_tstring import render_text
 
 
 def main() -> None:
@@ -55,9 +55,7 @@ def main() -> None:
     print("  ^^^ Injection succeeded: attacker controls the role!\n")
 
     # t-string: safe — value is properly escaped
-    tstring_text = render_text(
-        t'{{"role": "viewer", "username": {user_input}}}'
-    )
+    tstring_text = render_text(t'{{"role": "viewer", "username": {user_input}}}')
     parsed = json.loads(tstring_text)
     print(f"  t-string parsed role: {parsed.get('role')}")
     print(f"  t-string parsed username: {parsed.get('username')}")
