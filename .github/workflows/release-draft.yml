@@ -14,6 +14,9 @@ on:
 concurrency:
   group: release-draft
   cancel-in-progress: false
+  # The default queue keeps one pending run and cancels it when the next one arrives, so a
+  # stack merged at once or a replay would drop analyses.
+  queue: max
 
 permissions:
   contents: write
@@ -154,12 +157,6 @@ jobs:
             echo "$DELIMITER"
           } >> $GITHUB_OUTPUT
 
-      - name: Add breaking-change-analyzed label
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr edit ${{ needs.resolve-pr.outputs.number }} --add-label "breaking-change-analyzed"
-
       - name: Add breaking-change label if applicable
         if: steps.parse.outputs.has_breaking_changes == 'true'
         env:
@@ -198,6 +195,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HAS_BC: ${{ steps.parse.outputs.has_breaking_changes }}
           BC_CONTENT: ${{ steps.parse.outputs.breaking_changes_content }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: |
           set -euo pipefail
 
@@ -280,6 +278,12 @@ jobs:
             fi
           fi
 
+          # A repeated run (for example after the label step failed) must not add the entry twice.
+          if [ -n "$BC_CONTENT" ] && printf '%s\n' "$EXISTING_BC" | grep -qF "(#$PR_NUMBER)"; then
+            echo "The draft already lists #$PR_NUMBER; keeping its entry"
+            BC_CONTENT=""
+          fi
+
           FINAL_BC=""
           if [ -n "$BC_CONTENT" ] && [ -n "$EXISTING_BC" ]; then
             MERGED_BC=$(printf '%s\n\n%s' "$EXISTING_BC" "$BC_CONTENT" | awk '
@@ -339,3 +343,10 @@ jobs:
               exit 1
             fi
           fi
+
+      # Last, so that a run whose draft update failed is analyzed again when rerun.
+      - name: Add breaking-change-analyzed label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr edit ${{ needs.resolve-pr.outputs.number }} --add-label "breaking-change-analyzed"
