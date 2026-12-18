@@ -53,6 +53,24 @@ This example demonstrates YAML-specific features: anchors, aliases, tags, and bl
 !!! warning
     Although YAML 1.2.2 Core Schema supports `.inf` and `.nan`, this library rejects `float("inf")` and `float("nan")` to keep output portable across parsers. Anchor/tag fragments must be non-empty and whitespace-free.
 
+## Mapping keys
+
+YAML 1.2 requires the keys of a mapping to be unique, so a key that appears twice in one
+mapping raises `TemplateSemanticError`, whether the template writes it, an interpolation
+produces it, or two keys of an interpolated `dict` become the same YAML key. Keys are compared
+as YAML nodes: `a` and `"a"` are the same key, while `1`, `1.0`, `true` and `"1"` are four
+different keys. Tags are compared by their full names, and an alias key is the node its anchor
+names. Every `<<` key, quoted or tagged, is the merge key, so a mapping has at most one; list
+several mappings in it to merge them all. Explicit keys still override merged entries.
+
+Each check applies to the keys of the output it produces. `render_text` writes a key
+interpolation with a conversion or format spec as a quoted string, while `render_data` reads
+its text as YAML: with `k = "1"`, `{k!s}` is the string key `"1"` in the text and the integer
+key `1` in the data. `render_result` checks both.
+
+Python dictionaries compare `1`, `1.0` and `True` as equal, so when one mapping uses more than
+one of them, the `render_data` result has a single entry for them, holding the last value.
+
 Nested `Template` objects are not rendered recursively when passed as interpolation values.
 Compose templates with PEP 750 template concatenation before calling `render_data`,
 `render_text`, or `render_result`.

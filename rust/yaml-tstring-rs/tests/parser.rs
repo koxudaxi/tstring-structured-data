@@ -251,6 +251,27 @@ fn formats_explicit_complex_keys_as_flow_when_required() {
 }
 
 #[test]
+fn reads_a_question_mark_at_the_start_of_a_flow_key_as_the_explicit_key_indicator() {
+    let format = |source: &str| {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        format_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"))
+    };
+
+    for (source, formatted) in [
+        (
+            "{?x: 1, ??y: 2, \"?z\": 3}\n",
+            "{ x: 1, ? ?y: 2, \"?z\": 3 }",
+        ),
+        ("{?x, ?}\n", "{ x: null, null: null }"),
+        ("[?x: 1, ?y, ? z: 2]\n", "[ { x: 1 }, ?y, { z: 2 } ]"),
+    ] {
+        assert_eq!(format(source), formatted, "{source:?}");
+        assert_eq!(format(formatted), formatted, "{formatted:?}");
+    }
+}
+
+#[test]
 fn preserves_required_newline_for_empty_block_scalars() {
     let template =
         TemplateInput::from_segments(vec![TemplateSegment::StaticText("value: |\n".to_owned())]);
@@ -327,5 +348,118 @@ fn yaml_parse_errors_explain_indentation_and_leftover_content() {
         assert_eq!(error.diagnostics[0].code, "yaml.parse", "{source:?}");
         assert!(error.diagnostics[0].span.is_some(), "{source:?}");
         assert_eq!(error.message, expected, "{source:?}");
+    }
+}
+
+#[test]
+fn checks_duplicate_mapping_keys_that_contain_no_interpolation() {
+    for (source, key, offset) in [
+        ("a: 1\na: 2\n", "\"a\"", 5),
+        ("a: 1\n\"a\": 2\n", "\"a\"", 5),
+        ("a: 1\n'a': 2\n", "\"a\"", 5),
+        ("{a: 1, a: 2}\n", "\"a\"", 7),
+        ("- x: 1\n  x: 2\n", "\"x\"", 9),
+        ("0x10: a\n16: b\n", "16", 8),
+        ("~: a\nnull: b\n", "null", 5),
+        ("!!str a: 1\na: 2\n", "\"a\"", 11),
+        ("? [1, 2]\n: a\n? [1, 2]\n: b\n", "[1, 2]", 13),
+        (
+            "? {a: 1, b: 2}\n: x\n? {b: 2, a: 1}\n: y\n",
+            "{\"a\": 1, \"b\": 2}",
+            19,
+        ),
+        ("<<: {a: 1}\n<<: {b: 2}\n", "\"<<\"", 11),
+        ("<<: {a: 1}\n!local \"<<\": {b: 2}\n", "\"<<\"", 11),
+        (": a\n: b\n", "null", 4),
+        ("{?x: 1, x: 2}\n", "\"x\"", 8),
+        (
+            "%TAG !e! tag:example.com,2020:\n%TAG !f! tag:example.com,2020:fl\n---\n!e!flavor \"x\": 1\n!f!avor \"x\": 2\n",
+            "!<tag:example.com,2020:flavor> \"x\"",
+            85,
+        ),
+    ] {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        let error = check_template(&template).expect_err("expected a duplicate key");
+        assert_eq!(error.diagnostics[0].code, "tstring.semantic", "{source:?}");
+        assert_eq!(
+            error.message,
+            format!(
+                "Duplicate YAML mapping key {key} cannot appear more than once in the same mapping."
+            ),
+            "{source:?}"
+        );
+        let span = error.diagnostics[0].span.as_ref().expect("expected a span");
+        assert_eq!(span.start.offset, offset, "{source:?}");
+    }
+}
+
+#[test]
+fn compares_yaml_mapping_keys_as_nodes() {
+    for source in [
+        "1: a\n\"1\": b\n",
+        "1: a\n1.0: b\ntrue: c\n",
+        "a: 1\n!foo a: 2\n",
+        "base: &b {x: 1}\nd:\n  <<: *b\n  x: 2\n",
+        "a: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: [*a, *b]\n  x: 3\n",
+        "{\"?x\": 1, x: 2}\n",
+        "{?x, ??x}\n",
+        "a: 1\nb:\n  a: 2\n",
+        "---\na: 1\n---\na: 2\n",
+    ] {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        check_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+    }
+}
+
+#[test]
+fn leaves_keys_that_depend_on_interpolations_to_render_time() {
+    let interpolated = TemplateInput::from_segments(vec![
+        TemplateSegment::StaticText(String::new()),
+        interpolation(0, "key"),
+        TemplateSegment::StaticText(": 1\nkey: 2\n".to_owned()),
+    ]);
+    check_template(&interpolated).expect("expected the interpolated key to be left to rendering");
+
+    let alias = TemplateInput::from_segments(vec![TemplateSegment::StaticText(
+        "a: &k key\n*k : 1\nkey: 2\n".to_owned(),
+    )]);
+    check_template(&alias).expect("expected the alias key to be left to rendering");
+}
+
+#[test]
+fn treats_a_colon_at_the_end_of_the_input_as_a_mapping_indicator() {
+    let parse = |source: &str| {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        check_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+        parse_template(&template).unwrap().documents.remove(0).value
+    };
+
+    for source in ["x:", ":", "a: 1\nb:"] {
+        assert!(
+            matches!(parse(source), YamlValueNode::Mapping(_)),
+            "{source:?}"
+        );
+    }
+    let YamlValueNode::Mapping(outer) = parse("a:\n  b:") else {
+        panic!("expected a mapping");
+    };
+    assert!(matches!(outer.entries[0].value, YamlValueNode::Mapping(_)));
+    let YamlValueNode::Sequence(sequence) = parse("- a:") else {
+        panic!("expected a sequence");
+    };
+    assert!(matches!(sequence.items[0], YamlValueNode::Mapping(_)));
+
+    for source in ["a: b:", "url: http:"] {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        let error = check_template(&template).expect_err("expected a YAML parse failure");
+        assert_eq!(
+            error.message,
+            "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
+            "{source:?}"
+        );
     }
 }

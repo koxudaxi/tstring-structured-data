@@ -4,7 +4,7 @@ from pathlib import Path
 from string.templatelib import Template
 
 import pytest
-from tstring_core import TemplateError
+from tstring_core import TemplateError, TemplateSemanticError
 from tstring_core._conformance import load_conformance_suite
 
 from yaml_tstring import render_data, render_text
@@ -12,6 +12,10 @@ from yaml_tstring import render_data, render_text
 YAML_SUITE = load_conformance_suite("yaml", "1.2.2")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 YAML_VENDOR_ROOT = REPO_ROOT / "conformance" / "yaml" / "vendor" / "yaml-test-suite"
+# The yaml-test-suite checks parsing only. These cases parse, but repeat a key
+# in one mapping, which YAML 1.2 does not allow in loaded data: 2JQS has two
+# empty (null) keys, and in X38W the alias key *a is the anchored key [a, b].
+YAML_VENDOR_DUPLICATE_KEY_CASES = frozenset({"2JQS", "X38W"})
 
 
 @pytest.mark.parametrize(
@@ -65,6 +69,10 @@ def test_yaml_full_vendor_suite(
     case_id: str, source_text: str, expects_error: bool
 ) -> None:
     template = Template(source_text)
+    if case_id in YAML_VENDOR_DUPLICATE_KEY_CASES:
+        with pytest.raises(TemplateSemanticError, match="Duplicate YAML mapping key"):
+            render_data(template)
+        return
     if expects_error:
         with pytest.raises(TemplateError):
             render_data(template)
