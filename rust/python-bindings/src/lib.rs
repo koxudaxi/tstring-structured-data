@@ -5399,7 +5399,7 @@ mod tests {
             let module = PyModule::from_code(
                 py,
                 pyo3::ffi::c_str!(
-                    "from string.templatelib import Template\nmissing_comma=Template('[\"a\" true]')\ntrailing_comma=Template('{\"a\":1,}')\ninvalid_fragment=Template('[null {\"a\":1}]')\nunexpected_trailing=Template('{\"a\":1}}')\n"
+                    "from string.templatelib import Template\nmissing_comma=Template('[\"a\" true]')\ntrailing_comma=Template('{\"a\":1,}')\ninvalid_fragment=Template('[null{\"a\":1}]')\nunexpected_trailing=Template('{\"a\":1}}')\n"
                 ),
                 pyo3::ffi::c_str!("test_bindings_json_structural_invalids.py"),
                 pyo3::ffi::c_str!("test_bindings_json_structural_invalids"),
@@ -5410,13 +5410,19 @@ mod tests {
             let err = render_json_text(py, &missing_comma)
                 .expect_err("expected JSON missing-comma parse error");
             assert!(err.is_instance_of::<TemplateParseError>(py));
-            assert!(err.to_string().contains("Expected ',' in JSON template"));
+            assert!(
+                err.to_string()
+                    .contains("Expected ',' or ']' after a JSON array item")
+            );
 
             let trailing_comma = module.getattr("trailing_comma").unwrap();
             let err = render_json_text(py, &trailing_comma)
                 .expect_err("expected JSON trailing-comma parse error");
             assert!(err.is_instance_of::<TemplateParseError>(py));
-            assert!(err.to_string().contains("quoted strings or interpolations"));
+            assert!(
+                err.to_string()
+                    .contains("Trailing commas are not permitted in JSON objects")
+            );
 
             let invalid_fragment = module.getattr("invalid_fragment").unwrap();
             let err = render_json_text(py, &invalid_fragment)
@@ -5461,12 +5467,27 @@ mod tests {
                 ("bad_exp_plus_minus", "Invalid JSON number literal"),
                 ("bad_exp_minus_plus", "Invalid JSON number literal"),
                 ("extra_decimal", "Invalid JSON number literal"),
-                ("array_space_number", "Invalid JSON number literal"),
-                ("object_space_number", "Invalid JSON number literal"),
+                (
+                    "array_space_number",
+                    "Expected ',' or ']' after a JSON array item",
+                ),
+                (
+                    "object_space_number",
+                    "Expected ',' or '}' after a JSON object member",
+                ),
                 ("truee", "Expected a JSON value"),
-                ("true_then_number", "Expected a JSON value"),
-                ("object_true_then_number", "Expected a JSON value"),
-                ("false_fragment", "Invalid promoted JSON fragment content"),
+                (
+                    "true_then_number",
+                    "Expected ',' or ']' after a JSON array item",
+                ),
+                (
+                    "object_true_then_number",
+                    "Expected ',' or '}' after a JSON object member",
+                ),
+                (
+                    "false_fragment",
+                    "Expected ',' or ']' after a JSON array item",
+                ),
                 (
                     "array_trailing_object",
                     "Unexpected trailing content in JSON template",

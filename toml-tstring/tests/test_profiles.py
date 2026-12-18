@@ -190,6 +190,27 @@ def test_toml_formatted_interpolation_obeys_profile_boundaries() -> None:
         toml_tstring.render_data(template, profile="1.0")
 
 
+def test_toml_1_1_inline_table_entries_need_a_comma_across_lines() -> None:
+    answer = 42
+
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '}' after a TOML inline table entry"
+    ):
+        toml_tstring.render_data(Template("value = { a = 1\nb = 2 }\n"))
+
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '\\]' after a TOML array item"
+    ):
+        toml_tstring.render_data(Template("value = { a = [1\nb = 2] }\n"))
+
+    assert toml_tstring.render_data(Template("value = { a = 1\n, b = 2 }\n")) == {
+        "value": {"a": 1, "b": 2}
+    }
+    assert toml_tstring.render_data(t"value = {{ a = {answer}\n}}\n") == {
+        "value": {"a": 42}
+    }
+
+
 def test_extension_private_result_payload_helpers_remain_available() -> None:
     text, data = _render_toml_result_payload(t"value = 1", "1.0")
 

@@ -260,3 +260,72 @@ fn preserves_required_newline_for_empty_block_scalars() {
         "value: |\n"
     );
 }
+
+#[test]
+fn yaml_parse_errors_explain_indentation_and_leftover_content() {
+    for (source, expected) in [
+        (
+            "spec:\n  containers:\n    - name: web\n      image: nginx\n     ports:\n       - 80\n",
+            "Incorrect YAML indentation: this line is indented 5 spaces, between the enclosing levels 4 and 6; align it with one of them.",
+        ),
+        (
+            "metadata:\n  name: x\n   labels:\n    app: web\n",
+            "Incorrect YAML indentation: this line is indented 3 spaces, deeper than the mapping above it (2 spaces), but the previous value cannot contain nested content.",
+        ),
+        (
+            "env:\n  - name: A\n    value: a\n   - name: B\n",
+            "Incorrect YAML indentation: this line is indented 3 spaces, between the enclosing levels 2 and 4; align it with one of them.",
+        ),
+        (
+            "metadata:\n  name: x\n   labels:\n  namespace: y\n",
+            "Incorrect YAML indentation: this line is indented 3 spaces, deeper than the mapping above it (2 spaces), but the previous value cannot contain nested content.",
+        ),
+        (
+            "items:\n  - a\n  b\n",
+            "This line is aligned with the YAML sequence above it (2 spaces) but is not a '- ' item.",
+        ),
+        (
+            "a: 1\n- b\n",
+            "This line is aligned with the YAML mapping above it (0 spaces) but is not a 'key: value' entry.",
+        ),
+        (
+            "  a: 1\nb: 2\n",
+            "Incorrect YAML indentation: this line is indented 0 spaces, less than the top-level block (2 spaces).",
+        ),
+        (
+            "a: x:\nb: 1\n",
+            "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
+        ),
+        (
+            "a: b: c\n",
+            "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
+        ),
+        (
+            "key: - a\n",
+            "A YAML block sequence cannot start here; put each '- ' item on its own line.",
+        ),
+        (
+            "a:\n  - x\nb: [] junk\n",
+            "Unexpected trailing YAML content.",
+        ),
+        (
+            "a:\n  - x\n b: 1\n",
+            "Incorrect YAML indentation: this line is indented 1 space, between the enclosing levels 0 and 2; align it with one of them.",
+        ),
+        (
+            "image: \"nginx\n",
+            "Unterminated YAML double-quoted scalar.",
+        ),
+        (
+            "image: \"nginx\nname: web\n",
+            "Unterminated YAML double-quoted scalar: close the quote, or indent its continuation line.",
+        ),
+    ] {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        let error = check_template(&template).expect_err("expected YAML parse failure");
+        assert_eq!(error.diagnostics[0].code, "yaml.parse", "{source:?}");
+        assert!(error.diagnostics[0].span.is_some(), "{source:?}");
+        assert_eq!(error.message, expected, "{source:?}");
+    }
+}

@@ -600,7 +600,9 @@ def test_json_parse_errors_are_structural() -> None:
     with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
         render_text(Template('{"a": 1.}'))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Unexpected trailing content in JSON template"
+    ):
         render_text(Template("true false"))
 
     with pytest.raises(TemplateParseError, match="Expected a JSON value"):
@@ -618,10 +620,14 @@ def test_json_parse_errors_are_structural() -> None:
     with pytest.raises(TemplateParseError, match="Expected ':' in JSON template"):
         render_text(Template('{"a" 1}'))
 
-    with pytest.raises(TemplateParseError, match="quoted strings or interpolations"):
+    with pytest.raises(
+        TemplateParseError, match="Trailing commas are not permitted in JSON objects"
+    ):
         render_text(Template('{"a":1,}'))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Trailing commas are not permitted in JSON arrays"
+    ):
         render_text(Template("[1,2,]"))
 
     with pytest.raises(TemplateParseError, match="Expected a JSON value"):
@@ -639,10 +645,14 @@ def test_json_parse_errors_are_structural() -> None:
     with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
         render_text(Template('{"a": -01}'))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template("[true false]"))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '}' after a JSON object member"
+    ):
         render_text(Template('{"a": true false}'))
 
     with pytest.raises(TemplateParseError, match="Expected a JSON value"):
@@ -681,20 +691,28 @@ def test_json_parse_errors_are_structural() -> None:
     with pytest.raises(TemplateParseError, match="Expected a JSON value"):
         render_text(Template('[{"a": nul}]'))
 
-    with pytest.raises(TemplateParseError, match="Expected ',' in JSON template"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template('["a" true]'))
 
-    with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template('{"a": [1 2]}'))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template('{"a": [true false]}'))
 
-    with pytest.raises(TemplateParseError, match="Expected ',' in JSON template"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template('[{"a": 1} {"b": 2}]'))
 
     with pytest.raises(
-        TemplateParseError, match="Invalid promoted JSON fragment content"
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
     ):
         render_text(Template('[null {"a":1}]'))
 
@@ -752,11 +770,13 @@ def test_json_parse_errors_are_structural() -> None:
     with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
         render_text(Template("1e-+1"))
 
-    with pytest.raises(TemplateParseError, match="Expected ',' in JSON template"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template('["a" true]'))
 
     with pytest.raises(
-        TemplateParseError, match="Invalid promoted JSON fragment content"
+        TemplateParseError, match="Expected ',' or '}' after a JSON object member"
     ):
         render_text(Template('{"a": null "b": 1}'))
 
@@ -781,27 +801,37 @@ def test_json_parse_errors_are_structural() -> None:
     ):
         render_text(Template('{"a":1}}'))
 
-    with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template("[1 2]"))
 
-    with pytest.raises(TemplateParseError, match="Invalid JSON number literal"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '}' after a JSON object member"
+    ):
         render_text(Template('{"a":1 "b":2}'))
 
     with pytest.raises(TemplateParseError, match="Expected a JSON value"):
         render_text(Template("[truee]"))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
+    ):
         render_text(Template("[true 1]"))
 
-    with pytest.raises(TemplateParseError, match="Expected a JSON value"):
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '}' after a JSON object member"
+    ):
         render_text(Template('{"a": true 1}'))
 
     with pytest.raises(
-        TemplateParseError, match="Invalid promoted JSON fragment content"
+        TemplateParseError, match="Expected ',' or ']' after a JSON array item"
     ):
         render_text(Template('[false {"a":1}]'))
 
-    with pytest.raises(TemplateParseError, match="quoted strings or interpolations"):
+    with pytest.raises(
+        TemplateParseError, match="Trailing commas are not permitted in JSON objects"
+    ):
         render_text(Template('[{"a":1,}]'))
 
     with pytest.raises(
@@ -818,6 +848,64 @@ def test_json_parse_errors_are_structural() -> None:
         TemplateParseError, match="Unexpected trailing content in JSON template"
     ):
         render_text(Template('{"a": {"b": 1}}}'))
+
+
+def test_json_parse_errors_name_common_mistakes_around_interpolations() -> None:
+    value = "v"
+
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '\\]' after a JSON array item"
+    ):
+        render_text(t"[{value} 2]")
+
+    with pytest.raises(
+        TemplateParseError, match="Expected ',' or '}' after a JSON object member"
+    ):
+        render_text(t'{{"a": {value} "b": 2}}')
+
+    with pytest.raises(
+        TemplateParseError, match="Trailing commas are not permitted in JSON objects"
+    ):
+        render_text(t'{{"a": {value}, "b": 2,}}')
+
+    with pytest.raises(
+        TemplateParseError, match="Trailing commas are not permitted in JSON arrays"
+    ):
+        render_text(t"[{value}, 2,]")
+
+    with pytest.raises(
+        TemplateParseError,
+        match="JSON strings must use double quotes, not single quotes",
+    ):
+        render_text(t"{{'a': {value}}}")
+
+    with pytest.raises(
+        TemplateParseError,
+        match="JSON strings must use double quotes, not single quotes",
+    ):
+        render_text(t"{{\"a\": '{value}'}}")
+
+    with pytest.raises(
+        TemplateParseError, match="Unclosed JSON object: expected ',' or '}'"
+    ):
+        render_text(t'{{"a": {value}')
+
+    with pytest.raises(TemplateParseError, match="Comments are not allowed in JSON"):
+        render_text(t'{{"a": {value} // note\n}}')
+
+    with pytest.raises(
+        TemplateParseError, match="Bare JSON text cannot contain whitespace"
+    ):
+        render_text(t'{{"a": Hello {value}}}')
+
+    with pytest.raises(
+        TemplateParseError, match="Unexpected trailing content in JSON template"
+    ):
+        render_text(t"{value} tail")
+
+    assert render_data(t'{{"status": active-{value}, "items": [ {value} , 2 ]}}') == (
+        {"status": "active-v", "items": ["v", 2]}
+    )
 
 
 def test_json_unrepresentable_values_fail() -> None:
