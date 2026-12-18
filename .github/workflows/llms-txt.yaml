@@ -13,12 +13,12 @@ on:
       - 'docs/**/*.md'
       - 'zensical.toml'
       - 'scripts/build_llms_txt.py'
-  pull_request_target:
-    types: [labeled]
-    paths:
-      - 'docs/**/*.md'
-      - 'zensical.toml'
-      - 'scripts/build_llms_txt.py'
+
+# Cancel superseded runs of a pull request. Other runs get their own group,
+# so every push to main runs to the end.
+concurrency:
+  group: llms-txt-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -28,9 +28,7 @@ jobs:
     if: |
       github.event_name == 'push' ||
       !github.event.pull_request.head.repo.fork ||
-      github.actor == 'koxudaxi' ||
-      (github.event_name == 'pull_request_target' && github.event.label.name == 'safe-to-fix' &&
-       github.event.sender.login == 'koxudaxi')
+      github.actor == 'koxudaxi'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -40,7 +38,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
           repository: ${{ github.event.pull_request.head.repo.full_name }}
       - uses: actions/checkout@v6
-        if: github.event_name == 'push' || github.event_name == 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.ref || github.ref }}
@@ -53,7 +51,7 @@ jobs:
       - name: Build llms.txt
         run: uv run python scripts/build_llms_txt.py
       - name: Commit and push if changed
-        if: github.event_name == 'push' || github.event_name == 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
