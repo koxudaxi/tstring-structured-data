@@ -186,20 +186,49 @@ pub enum YamlValueNode {
 pub struct YamlParser {
     items: Vec<StreamItem>,
     index: usize,
+    /// Block collections enclosing the current position, outermost first.
+    open_blocks: Vec<YamlBlock>,
+    /// The line where the innermost block collection last stopped, with the
+    /// blocks that were open there. If no enclosing block takes that line
+    /// either, it explains why the line is left over.
+    stopped_block: Option<(usize, Vec<YamlBlock>)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct YamlBlock {
+    indent: usize,
+    kind: YamlBlockKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum YamlBlockKind {
+    Mapping,
+    Sequence,
+}
+
+impl YamlBlockKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mapping => "mapping",
+            Self::Sequence => "sequence",
+        }
+    }
 }
 
 impl YamlParser {
     #[must_use]
     pub fn new(template: &TemplateInput) -> Self {
-        Self {
-            items: template.flatten(),
-            index: 0,
-        }
+        Self::from_items(template.flatten())
     }
 
     #[must_use]
     pub fn from_items(items: Vec<StreamItem>) -> Self {
-        Self { items, index: 0 }
+        Self {
+            items,
+            index: 0,
+            open_blocks: Vec::new(),
+            stopped_block: None,
+        }
     }
 
     pub fn parse(&mut self) -> BackendResult<YamlDocumentNode> {
@@ -210,7 +239,7 @@ impl YamlParser {
         self.skip_trailing_document_space();
         self.skip_blank_lines();
         if self.current_kind() != "eof" {
-            return Err(self.error("Unexpected trailing YAML content."));
+            return Err(self.leftover_content_error());
         }
         Ok(YamlDocumentNode {
             span: self.span_from(start),
@@ -252,6 +281,117 @@ impl YamlParser {
         BackendError::parse_at("yaml.parse", message, Some(self.current().span().clone()))
     }
 
+    fn enter_block(&mut self, indent: usize, kind: YamlBlockKind) {
+        self.open_blocks.push(YamlBlock { indent, kind });
+    }
+
+    /// Closes the innermost block collection. When it stops at a line that
+    /// still has content, the deepest block to stop there records the open
+    /// blocks so a leftover line can be explained.
+    fn leave_block(&mut self) {
+        let line_start = self.line_start_index(self.index);
+        if self.current_kind() != "eof"
+            && self
+                .stopped_block
+                .as_ref()
+                .is_none_or(|(line, _)| *line != line_start)
+        {
+            self.stopped_block = Some((line_start, self.open_blocks.clone()));
+        }
+        self.open_blocks.pop();
+    }
+
+    fn line_start_index(&self, mut probe: usize) -> usize {
+        while probe > 0 && self.items[probe - 1].char() != Some('\n') {
+            probe -= 1;
+        }
+        probe
+    }
+
+    /// Error for content that no block collection, scalar or line end could
+    /// take at the current position.
+    fn leftover_content_error(&self) -> BackendError {
+        let line_indent = self.current_line_indent();
+        if self.current_char() == Some(':')
+            && matches!(self.peek_char(1), Some(' ' | '\t' | '\r' | '\n') | None)
+        {
+            if let Some(block) = self.open_blocks.last()
+                && line_indent > block.indent
+            {
+                return self.deeper_than_block_error(line_indent, *block);
+            }
+            return self.error(
+                "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
+            );
+        }
+        let line_start = self.line_start_index(self.index);
+        let Some((line, blocks)) = &self.stopped_block else {
+            return self.error("Unexpected trailing YAML content.");
+        };
+        let blank_line = self.items[line_start..]
+            .iter()
+            .take_while(|item| item.char() != Some('\n'))
+            .all(|item| matches!(item.char(), Some(' ' | '\t' | '\r')));
+        if *line != line_start || blank_line {
+            return self.error("Unexpected trailing YAML content.");
+        }
+        if let Some(innermost) = blocks.last()
+            && line_indent > innermost.indent
+        {
+            return self.deeper_than_block_error(line_indent, *innermost);
+        }
+        if let Some(aligned) = blocks
+            .iter()
+            .rev()
+            .find(|block| block.indent == line_indent)
+        {
+            let expected = match aligned.kind {
+                YamlBlockKind::Mapping => "a 'key: value' entry",
+                YamlBlockKind::Sequence => "a '- ' item",
+            };
+            return self.error(format!(
+                "This line is aligned with the YAML {} above it ({}) but is not {expected}.",
+                aligned.kind.name(),
+                spaces(line_indent)
+            ));
+        }
+        let lower = blocks
+            .iter()
+            .map(|block| block.indent)
+            .filter(|indent| *indent < line_indent)
+            .max();
+        let upper = blocks
+            .iter()
+            .map(|block| block.indent)
+            .filter(|indent| *indent > line_indent)
+            .min();
+        match (lower, upper) {
+            (Some(lower), Some(upper)) => self.error(format!(
+                "Incorrect YAML indentation: this line is indented {}, between the enclosing levels {lower} and {upper}; align it with one of them.",
+                spaces(line_indent)
+            )),
+            (None, Some(upper)) => self.error(format!(
+                "Incorrect YAML indentation: this line is indented {}, less than the top-level block ({}).",
+                spaces(line_indent),
+                spaces(upper)
+            )),
+            _ => self.error("Unexpected trailing YAML content."),
+        }
+    }
+
+    fn deeper_than_block_error(&self, line_indent: usize, block: YamlBlock) -> BackendError {
+        self.error(format!(
+            "Incorrect YAML indentation: this line is indented {}, deeper than the {} above it ({}), but the previous value cannot contain nested content.",
+            spaces(line_indent),
+            block.kind.name(),
+            spaces(block.indent)
+        ))
+    }
+
+    fn block_sequence_not_allowed_error(&self) -> BackendError {
+        self.error("A YAML block sequence cannot start here; put each '- ' item on its own line.")
+    }
+
     fn advance(&mut self) {
         if self.current_kind() != "eof" {
             self.index += 1;
@@ -263,10 +403,7 @@ impl YamlParser {
     }
 
     fn current_line_indent(&self) -> usize {
-        let mut probe = self.index;
-        while probe > 0 && self.items[probe - 1].char() != Some('\n') {
-            probe -= 1;
-        }
+        let mut probe = self.line_start_index(self.index);
         let mut indent = 0;
         while matches!(self.items[probe].char(), Some(' ')) {
             indent += 1;
@@ -355,7 +492,7 @@ impl YamlParser {
         }
         let decorated = self.parse_decorators()?;
         if decorated.is_some() && self.starts_sequence_item() {
-            return Err(self.error("Unexpected trailing YAML content."));
+            return Err(self.block_sequence_not_allowed_error());
         }
         let value = if decorated.is_some() && self.decorator_line_break_ahead() {
             self.consume_inline_comment_and_line_break();
@@ -561,10 +698,8 @@ impl YamlParser {
         {
             return true;
         }
-        let mut parser = Self {
-            items: self.items.clone(),
-            index: probe,
-        };
+        let mut parser = Self::from_items(self.items.clone());
+        parser.index = probe;
         if parser.parse_key().is_err() {
             return false;
         }
@@ -630,7 +765,7 @@ impl YamlParser {
             }
             None => Ok(()),
             _ if self.current_kind() == "eof" => Ok(()),
-            _ => Err(self.error("Unexpected trailing YAML content.")),
+            _ => Err(self.leftover_content_error()),
         }
     }
 
@@ -713,6 +848,7 @@ impl YamlParser {
 
     fn parse_block_sequence(&mut self, indent: usize) -> BackendResult<YamlSequenceNode> {
         let start = self.mark();
+        self.enter_block(indent, YamlBlockKind::Sequence);
         let mut items = Vec::new();
         let mut first_item = true;
         loop {
@@ -783,6 +919,7 @@ impl YamlParser {
                 break;
             }
         }
+        self.leave_block();
         Ok(YamlSequenceNode {
             span: self.span_from(start),
             items,
@@ -792,6 +929,7 @@ impl YamlParser {
 
     fn parse_compact_sequence(&mut self, indent: usize) -> BackendResult<YamlSequenceNode> {
         let start = self.mark();
+        self.enter_block(indent, YamlBlockKind::Sequence);
         let mut items = Vec::new();
         let mut first_item = true;
         loop {
@@ -862,6 +1000,7 @@ impl YamlParser {
                 break;
             }
         }
+        self.leave_block();
         Ok(YamlSequenceNode {
             span: self.span_from(start),
             items,
@@ -871,6 +1010,7 @@ impl YamlParser {
 
     fn parse_compact_mapping(&mut self, indent: usize) -> BackendResult<YamlMappingNode> {
         let start = self.mark();
+        self.enter_block(indent, YamlBlockKind::Mapping);
         let mut entries = Vec::new();
         loop {
             let entry_start = self.mark();
@@ -905,6 +1045,7 @@ impl YamlParser {
             }
             self.consume_indent(indent)?;
         }
+        self.leave_block();
         Ok(YamlMappingNode {
             span: self.span_from(start),
             entries,
@@ -914,6 +1055,7 @@ impl YamlParser {
 
     fn parse_block_mapping(&mut self, indent: usize) -> BackendResult<YamlMappingNode> {
         let start = self.mark();
+        self.enter_block(indent, YamlBlockKind::Mapping);
         let mut entries = Vec::new();
         let mut first_entry = true;
         loop {
@@ -952,6 +1094,7 @@ impl YamlParser {
                 break;
             }
         }
+        self.leave_block();
         Ok(YamlMappingNode {
             span: self.span_from(start),
             entries,
@@ -1047,7 +1190,7 @@ impl YamlParser {
                     self.parse_compact_sequence(indent + 2)?,
                 ));
             }
-            return Err(self.error("Unexpected trailing YAML content."));
+            return Err(self.block_sequence_not_allowed_error());
         }
         if allow_inline_compact_sequence && self.line_has_mapping_key() {
             return Ok(YamlValueNode::Mapping(
@@ -1086,7 +1229,7 @@ impl YamlParser {
                         self.parse_compact_sequence(indent + 2)?,
                     ));
                 }
-                return Err(self.error("Unexpected trailing YAML content."));
+                return Err(self.block_sequence_not_allowed_error());
             }
             if allow_inline_compact_sequence && self.line_has_mapping_key() {
                 return Ok(YamlValueNode::Mapping(
@@ -1176,7 +1319,7 @@ impl YamlParser {
     ) -> BackendResult<YamlValueNode> {
         let decorated = self.parse_decorators()?;
         if decorated.is_some() && self.starts_sequence_item() {
-            return Err(self.error("Unexpected trailing YAML content."));
+            return Err(self.block_sequence_not_allowed_error());
         }
         if decorated.is_some() && self.decorator_line_break_ahead() {
             self.consume_inline_comment_and_line_break();
@@ -1527,11 +1670,16 @@ impl YamlParser {
             } else {
                 indent >= parent_indent
             };
+            if self.current_kind() == "eof" {
+                return Err(self.error("Unterminated YAML double-quoted scalar."));
+            }
             if !has_required_indent
                 && !matches!(self.current_char(), Some('\r' | '\n'))
                 && self.current_char() != Some(terminator)
             {
-                return Err(self.error("Invalid YAML quoted-scalar line break."));
+                return Err(self.error(
+                    "Unterminated YAML double-quoted scalar: close the quote, or indent its continuation line.",
+                ));
             }
             if !matches!(self.current_char(), Some('\r' | '\n')) {
                 break;
@@ -1655,10 +1803,12 @@ impl YamlParser {
             {
                 break;
             }
+            // A plain scalar cannot contain ':' followed by whitespace or a
+            // line break: that ':' is a mapping indicator.
             if !key_mode
                 && stop_chars.is_none()
                 && ch == ':'
-                && matches!(self.peek_char(1), Some(' ' | '\t'))
+                && matches!(self.peek_char(1), Some(' ' | '\t' | '\r' | '\n'))
             {
                 break;
             }
@@ -2263,6 +2413,14 @@ pub fn format_template_with_profile(
 
 pub fn format_template(template: &TemplateInput) -> BackendResult<String> {
     format_template_with_profile(template, YamlProfile::default())
+}
+
+fn spaces(count: usize) -> String {
+    if count == 1 {
+        "1 space".to_owned()
+    } else {
+        format!("{count} spaces")
+    }
 }
 
 fn validate_template_stream(stream: &YamlStreamNode) -> BackendResult<()> {

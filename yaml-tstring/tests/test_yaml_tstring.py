@@ -1305,6 +1305,42 @@ def test_yaml_errors_cover_parse_render_and_metadata_paths() -> None:
         render_text(t"value: {nested_template}")
 
 
+def test_yaml_parse_errors_explain_indentation_mistakes() -> None:
+    name = "web"
+
+    with pytest.raises(
+        TemplateParseError,
+        match="indented 5 spaces, between the enclosing levels 4 and 6",
+    ):
+        render_text(
+            t"spec:\n  containers:\n    - name: {name}\n      image: nginx\n"
+            t"     ports:\n       - 80\n"
+        )
+
+    with pytest.raises(
+        TemplateParseError,
+        match="deeper than the mapping above it \\(2 spaces\\)",
+    ):
+        render_text(t"metadata:\n  name: {name}\n   labels:\n    app: x\n")
+
+    with pytest.raises(
+        TemplateParseError,
+        match="deeper than the mapping above it \\(2 spaces\\)",
+    ):
+        render_text(Template("metadata:\n  name: x\n   labels:\n  namespace: y\n"))
+
+    with pytest.raises(TemplateParseError, match="Unexpected ':' after a YAML value"):
+        render_text(t"a: b: {name}\n")
+
+    with pytest.raises(TemplateParseError, match="Unexpected ':' after a YAML value"):
+        render_text(Template("a: x:\nb: 1\n"))
+
+    with pytest.raises(
+        TemplateParseError, match="Unterminated YAML double-quoted scalar"
+    ):
+        render_text(t'image: "nginx:{name}\n')
+
+
 def test_yaml_requires_a_template_object() -> None:
     with pytest.raises(
         TypeError,
