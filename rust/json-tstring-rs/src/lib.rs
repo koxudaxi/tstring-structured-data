@@ -11,6 +11,8 @@ const JSON_VALUE_PYTHON_TYPE: &str =
 const JSON_ARRAY_PYTHON_TYPE: &str = "list[object] | tuple[object, ...]";
 const JSON_OBJECT_PYTHON_TYPE: &str = "dict[str, object]";
 const STRING_PYTHON_TYPE: &str = "str";
+const SINGLE_QUOTE_MESSAGE: &str = "JSON strings must use double quotes, not single quotes.";
+const COMMENT_MESSAGE: &str = "Comments are not allowed in JSON.";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum JsonProfile {
@@ -181,7 +183,7 @@ impl JsonParser {
         let value = self.parse_value()?;
         self.skip_whitespace();
         if self.current_kind() != "eof" {
-            return Err(self.error("Unexpected trailing content in JSON template."));
+            return Err(self.unexpected_token("Unexpected trailing content in JSON template."));
         }
         Ok(JsonDocumentNode {
             span: self.span_from(start),
@@ -217,7 +219,71 @@ impl JsonParser {
     }
 
     fn error(&self, message: impl Into<String>) -> BackendError {
-        BackendError::parse_at("json.parse", message, Some(self.current().span().clone()))
+        self.error_at(self.index, message)
+    }
+
+    fn error_at(&self, index: usize, message: impl Into<String>) -> BackendError {
+        BackendError::parse_at(
+            "json.parse",
+            message,
+            Some(self.items[index].span().clone()),
+        )
+    }
+
+    /// Error for a token that cannot appear here; comments get their own
+    /// message because RFC 8259 has no comment syntax.
+    fn unexpected_token(&self, message: &str) -> BackendError {
+        if self.starts_comment_at(self.index) {
+            return self.error(COMMENT_MESSAGE);
+        }
+        self.error(message)
+    }
+
+    fn starts_comment_at(&self, index: usize) -> bool {
+        self.items[index].char() == Some('/')
+            && matches!(
+                self.items.get(index + 1).and_then(StreamItem::char),
+                Some('/' | '*')
+            )
+    }
+
+    /// Consumes what follows an object member or array item: the closing
+    /// bracket (returns `true`) or a ',' that must lead to another member
+    /// (returns `false`).
+    fn consume_member_end(
+        &mut self,
+        collection: &str,
+        member: &str,
+        close: char,
+    ) -> BackendResult<bool> {
+        self.skip_whitespace();
+        if self.current_char() == Some(close) {
+            self.advance();
+            return Ok(true);
+        }
+        if self.current_char() != Some(',') {
+            if self.current_kind() == "eof" {
+                return Err(self.error(format!(
+                    "Unclosed JSON {collection}: expected ',' or '{close}'."
+                )));
+            }
+            return Err(self.unexpected_token(&format!(
+                "Expected ',' or '{close}' after a JSON {collection} {member}."
+            )));
+        }
+        self.advance();
+        self.skip_whitespace();
+        if self.current_char() == Some(close) {
+            return Err(self.error(format!(
+                "Trailing commas are not permitted in JSON {collection}s."
+            )));
+        }
+        if self.current_kind() == "eof" {
+            return Err(self.error(format!(
+                "Unclosed JSON {collection}: expected a {member} after ','."
+            )));
+        }
+        Ok(false)
     }
 
     fn advance(&mut self) {
@@ -246,7 +312,7 @@ impl JsonParser {
 
         if self.current_kind() == "interpolation" {
             let interpolation = self.consume_interpolation("value")?;
-            if self.starts_value_terminator() {
+            if self.at_value_end() {
                 return Ok(JsonValueNode::Interpolation(interpolation));
             }
             return Ok(JsonValueNode::String(self.parse_promoted_string(
@@ -263,6 +329,9 @@ impl JsonParser {
         }
         if self.current_char() == Some('"') {
             return Ok(JsonValueNode::String(self.parse_string(true)?));
+        }
+        if self.current_char() == Some('\'') {
+            return Err(self.error(SINGLE_QUOTE_MESSAGE));
         }
         if matches!(self.current_char(), Some('-' | '0'..='9')) {
             return Ok(JsonValueNode::Literal(self.parse_number()?));
@@ -297,7 +366,7 @@ impl JsonParser {
             }
             self.advance();
         }
-        if !self.starts_value_terminator() {
+        if !self.at_value_end() {
             self.index = start_index;
             return Ok(None);
         }
@@ -321,7 +390,7 @@ impl JsonParser {
         if source.is_empty() {
             return Err(self.error("Expected a JSON number."));
         }
-        if !self.starts_value_terminator() {
+        if !self.at_value_end() {
             return Err(self.error("Invalid JSON number literal."));
         }
         let value: Value = serde_json::from_str(&source)
@@ -357,13 +426,9 @@ impl JsonParser {
                 key,
                 value,
             });
-            self.skip_whitespace();
-            if self.current_char() == Some('}') {
-                self.advance();
+            if self.consume_member_end("object", "member", '}')? {
                 break;
             }
-            self.consume_char(',')?;
-            self.skip_whitespace();
         }
 
         Ok(JsonObjectNode {
@@ -381,8 +446,13 @@ impl JsonParser {
                 value: JsonKeyValue::Interpolation(interpolation),
             });
         }
+        if self.current_char() == Some('\'') {
+            return Err(self.error(SINGLE_QUOTE_MESSAGE));
+        }
         if self.current_char() != Some('"') {
-            return Err(self.error("JSON object keys must be quoted strings or interpolations."));
+            return Err(self.unexpected_token(
+                "JSON object keys must be double-quoted strings or interpolations.",
+            ));
         }
         let string = self.parse_string(true)?;
         Ok(JsonKeyNode {
@@ -406,13 +476,9 @@ impl JsonParser {
 
         loop {
             items.push(self.parse_value()?);
-            self.skip_whitespace();
-            if self.current_char() == Some(']') {
-                self.advance();
+            if self.consume_member_end("array", "item", ']')? {
                 break;
             }
-            self.consume_char(',')?;
-            self.skip_whitespace();
         }
 
         Ok(JsonArrayNode {
@@ -457,7 +523,7 @@ impl JsonParser {
 
             buffer.push(self.current_char().unwrap_or_default());
             self.advance();
-            if !quoted && self.starts_value_terminator() {
+            if !quoted && self.at_value_end() {
                 break;
             }
         }
@@ -544,16 +610,17 @@ impl JsonParser {
         start: SourcePosition,
         mut chunks: Vec<JsonStringPart>,
     ) -> BackendResult<JsonStringNode> {
-        if chunks.is_empty() && self.starts_value_terminator() {
+        if chunks.is_empty() && self.at_value_end() {
             return Err(self.error("Expected a JSON value."));
         }
 
+        let start_index = self.index;
         let mut buffer = String::new();
         let mut saw_interpolation = chunks
             .iter()
             .any(|chunk| matches!(chunk, JsonStringPart::Interpolation(_)));
 
-        while self.current_kind() != "eof" && !self.starts_value_terminator() {
+        while !self.at_value_end() {
             if self.current_kind() == "interpolation" {
                 self.flush_buffer(&mut buffer, &mut chunks);
                 chunks.push(JsonStringPart::Interpolation(
@@ -575,9 +642,17 @@ impl JsonParser {
 
         self.flush_buffer(&mut buffer, &mut chunks);
         if !saw_interpolation {
+            if self.starts_comment_at(start_index) {
+                return Err(self.error_at(start_index, COMMENT_MESSAGE));
+            }
+            if self.bare_text_continues_after_whitespace() {
+                return Err(self.error_at(
+                    start_index,
+                    "Bare JSON text cannot contain whitespace; put the whole value in double quotes.",
+                ));
+            }
             return Err(self.error("Expected a JSON value."));
         }
-        self.trim_trailing_fragment_whitespace(&mut chunks);
         Ok(JsonStringNode {
             span: self.span_from(start),
             chunks,
@@ -585,34 +660,33 @@ impl JsonParser {
         })
     }
 
-    fn trim_trailing_fragment_whitespace(&self, chunks: &mut Vec<JsonStringPart>) {
-        while let Some(last) = chunks.last_mut() {
-            let JsonStringPart::Chunk(last_chunk) = last else {
-                return;
-            };
-            let trimmed = last_chunk.value.trim_end().to_owned();
-            if trimmed.is_empty() {
-                chunks.pop();
-                continue;
-            }
-            last_chunk.value = trimmed;
-            return;
-        }
-    }
-
-    fn starts_value_terminator(&self) -> bool {
+    /// Whether more bare text follows the whitespace at the current position,
+    /// as in `Hello {name}` written without quotes.
+    fn bare_text_continues_after_whitespace(&self) -> bool {
         let mut probe = self.index;
         while matches!(self.items[probe].char(), Some(ch) if ch.is_whitespace()) {
             probe += 1;
         }
-        matches!(
-            &self.items[probe],
-            StreamItem::Eof { .. }
-                | StreamItem::Char {
-                    ch: ',' | ']' | '}',
-                    ..
+        probe > self.index
+            && match &self.items[probe] {
+                StreamItem::Eof { .. } => false,
+                StreamItem::Char { ch, .. } => {
+                    !matches!(ch, ',' | ']' | '}') && !self.starts_comment_at(probe)
                 }
-        )
+                StreamItem::Interpolation { .. } => true,
+            }
+    }
+
+    /// Whether the value token that started earlier ends here. Whitespace
+    /// separates JSON tokens, so a bare fragment glued to an interpolation
+    /// (`active-{role}`) stops at the first whitespace; text after it needs a
+    /// ',' like any other member or item.
+    fn at_value_end(&self) -> bool {
+        match self.current() {
+            StreamItem::Eof { .. } => true,
+            StreamItem::Char { ch, .. } => ch.is_whitespace() || matches!(ch, ',' | ']' | '}'),
+            StreamItem::Interpolation { .. } => false,
+        }
     }
 
     fn consume_interpolation(&mut self, role: &str) -> BackendResult<JsonInterpolationNode> {

@@ -314,3 +314,100 @@ fn format_requires_raw_source_for_interpolations() {
     assert_eq!(error.kind, tstring_syntax::ErrorKind::Semantic);
     assert_eq!(error.diagnostics[0].code, "json.format");
 }
+
+/// Static text joined by interpolations: `["[", " 2]"]` is `[{value} 2]`.
+fn template_with_values(parts: &[&str]) -> TemplateInput {
+    let mut segments = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            segments.push(interpolation(index - 1, "value"));
+        }
+        segments.push(TemplateSegment::StaticText((*part).to_owned()));
+    }
+    TemplateInput::from_segments(segments)
+}
+
+#[test]
+fn json_parse_errors_name_common_mistakes() {
+    for (parts, expected) in [
+        (
+            &["{\"a\": ", ", \"b\": 2,}"][..],
+            "Trailing commas are not permitted in JSON objects.",
+        ),
+        (
+            &["[", ", 2,]"],
+            "Trailing commas are not permitted in JSON arrays.",
+        ),
+        (
+            &["{\"a\": ", " \"b\": 2}"],
+            "Expected ',' or '}' after a JSON object member.",
+        ),
+        (
+            &["[", " 2]"],
+            "Expected ',' or ']' after a JSON array item.",
+        ),
+        (&["[1 2]"], "Expected ',' or ']' after a JSON array item."),
+        (
+            &["[true ", "]"],
+            "Expected ',' or ']' after a JSON array item.",
+        ),
+        (
+            &["{'a': ", "}"],
+            "JSON strings must use double quotes, not single quotes.",
+        ),
+        (
+            &["{\"a\": '", "'}"],
+            "JSON strings must use double quotes, not single quotes.",
+        ),
+        (
+            &["{\"a\": ", ""],
+            "Unclosed JSON object: expected ',' or '}'.",
+        ),
+        (&["[", ""], "Unclosed JSON array: expected ',' or ']'."),
+        (
+            &["{\"a\": 1,"],
+            "Unclosed JSON object: expected a member after ','.",
+        ),
+        (
+            &["{\"a\": ", " // note\n}"],
+            "Comments are not allowed in JSON.",
+        ),
+        (
+            &["{\n  // note\n  \"a\": ", "\n}"],
+            "Comments are not allowed in JSON.",
+        ),
+        (
+            &["[", ", /* note */ 2]"],
+            "Comments are not allowed in JSON.",
+        ),
+        (
+            &["{\"a\": Hello ", "}"],
+            "Bare JSON text cannot contain whitespace; put the whole value in double quotes.",
+        ),
+        (
+            &["", " tail"],
+            "Unexpected trailing content in JSON template.",
+        ),
+    ] {
+        let error =
+            check_template(&template_with_values(parts)).expect_err("expected JSON parse failure");
+        assert_eq!(error.kind, tstring_syntax::ErrorKind::Parse, "{parts:?}");
+        assert_eq!(error.diagnostics[0].code, "json.parse", "{parts:?}");
+        assert!(error.diagnostics[0].span.is_some(), "{parts:?}");
+        assert_eq!(error.message, expected, "{parts:?}");
+    }
+}
+
+#[test]
+fn checks_bare_fragments_and_spaced_separators() {
+    for parts in [
+        &["{\"status\": active-", "}"][..],
+        &["{\"label\": ", "-", "}"],
+        &["{\"url\": //", "/path}"],
+        &["[ ", " , 2 ]"],
+        &["{\"a\": ", " }"],
+        &["{\n  \"a\": ", ",\n  \"b\": [\n    1,\n    2\n  ]\n}\n"],
+    ] {
+        check_template(&template_with_values(parts)).expect("expected check success");
+    }
+}
