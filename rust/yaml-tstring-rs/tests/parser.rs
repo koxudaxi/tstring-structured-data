@@ -301,6 +301,29 @@ fn reads_an_entry_with_nothing_more_indented_after_it_as_empty() {
 }
 
 #[test]
+fn formats_a_tagged_empty_node_as_its_properties() {
+    let format = |source: &str| {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        format_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"))
+    };
+
+    // `!!str null` would be the string "null", so the empty node keeps no
+    // text; a flow key needs a space before its `:`.
+    for (source, formatted) in [
+        ("- !!str\n- !!null\n- &x\n", "- !!str\n- !!null\n- &x null"),
+        ("a: !!str\nb: 1\n", "a: !!str\nb: 1"),
+        ("[!!str, !!str a]\n", "[ !!str, !!str a ]"),
+        ("{a: !!str, !!str : b}\n", "{ a: !!str, !!str : b }"),
+        ("!!str : a\n", "? !!str\n: a"),
+        ("- &x !!str\n- *x\n", "- !!str &x\n- *x"),
+    ] {
+        assert_eq!(format(source), formatted, "{source:?}");
+        assert_eq!(format(formatted), formatted, "{formatted:?}");
+    }
+}
+
+#[test]
 fn preserves_required_newline_for_empty_block_scalars() {
     let template =
         TemplateInput::from_segments(vec![TemplateSegment::StaticText("value: |\n".to_owned())]);

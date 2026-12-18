@@ -1518,6 +1518,40 @@ def test_yaml_block_entry_with_nothing_more_indented_after_it_is_empty() -> None
         render_data(Template("a: -"))
 
 
+def test_yaml_tagged_empty_node_is_the_empty_scalar_with_that_tag() -> None:
+    empty = ""
+
+    # yaml-test-suite FH7J and WZ62.
+    assert render_data(
+        Template("- !!str\n-\n  !!null : a\n  b: !!str\n- !!str : !!null\n")
+    ) == ["", {None: "a", "b": ""}, {"": None}]
+    assert render_data(Template("{\n  foo : !!str,\n  !!str : bar,\n}\n")) == {
+        "foo": "",
+        "": "bar",
+    }
+    assert render_data(Template("- !!str\n- !!null\n- !local\n")) == ["", None, None]
+
+    # A tagged empty node is written as its properties alone, because
+    # `!!str null` would be the string "null".
+    for template, text in (
+        (Template("- !!str\n- !!null"), "- !!str\n- !!null"),
+        (Template("a: !!str\nb: 1"), "a: !!str\nb: 1"),
+        (Template("[!!str]"), "[ !!str ]"),
+        (Template("{a: !!str, !!str : b}"), "{ a: !!str, !!str : b }"),
+        (Template("!!str : a"), "? !!str\n: a"),
+        (Template("- &x !!str\n- *x"), "- !!str &x\n- *x"),
+    ):
+        assert render_text(template) == text
+        assert render_data(Template(text)) == render_data(template)
+
+    assert render_text(t"- !!str {empty}") == '- !!str ""'
+    assert render_data(t"- !!str {empty}") == [""]
+    with pytest.raises(
+        TemplateSemanticError, match='representation "" could not be normalized'
+    ):
+        render_data(Template("a: !!int"))
+
+
 def test_yaml_requires_a_template_object() -> None:
     with pytest.raises(
         TypeError,
