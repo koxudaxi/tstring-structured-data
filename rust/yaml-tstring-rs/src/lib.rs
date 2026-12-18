@@ -689,10 +689,18 @@ impl YamlParser {
             probe += 1;
         }
         matches!(self.items.get(probe).and_then(StreamItem::char), Some('-'))
-            && matches!(
-                self.items.get(probe + 1).and_then(StreamItem::char),
-                Some(' ' | '\t' | '\n')
-            )
+            && self.separates_indicator_at(probe + 1)
+    }
+
+    /// Whether the item at `probe` ends a block indicator before it: a space,
+    /// a tab, a line break or the end of the input. Anything else makes the
+    /// indicator character the start of a plain scalar.
+    fn separates_indicator_at(&self, probe: usize) -> bool {
+        match self.items.get(probe) {
+            Some(StreamItem::Char { ch, .. }) => matches!(ch, ' ' | '\t' | '\n'),
+            Some(StreamItem::Eof { .. }) | None => true,
+            Some(StreamItem::Interpolation { .. }) => false,
+        }
     }
 
     /// Whether the current item is the last one before the end of the input.
@@ -715,10 +723,7 @@ impl YamlParser {
 
     fn line_has_mapping_key_at(&self, probe: usize) -> bool {
         if matches!(self.items.get(probe).and_then(StreamItem::char), Some('?'))
-            && matches!(
-                self.items.get(probe + 1).and_then(StreamItem::char),
-                Some(' ' | '\t' | '\n')
-            )
+            && self.separates_indicator_at(probe + 1)
         {
             return true;
         }
@@ -883,58 +888,7 @@ impl YamlParser {
             if !self.starts_sequence_item() {
                 break;
             }
-            self.advance();
-            if matches!(self.current_char(), Some(' ' | '\t')) {
-                self.skip_inline_spaces();
-            }
-            if self.current_starts_comment() {
-                while !matches!(self.current_char(), None | Some('\n')) {
-                    self.advance();
-                }
-                if self.current_char() == Some('\n') {
-                    self.advance();
-                }
-                self.skip_blank_lines();
-                if self.is_line_start() && self.current_char() == Some('\t') {
-                    self.consume_line_start_tabs()?;
-                }
-                let item = if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                    YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
-                } else {
-                    self.parse_block_node(self.current_line_indent())?
-                };
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines && self.current_kind() != "eof" {
-                    self.consume_line_end_required()?;
-                }
-            } else if self.current_kind() == "eof" || self.current_char() == Some('\n') {
-                if self.current_char() == Some('\n') {
-                    self.advance();
-                }
-                self.skip_blank_lines();
-                let item = self.parse_block_node(self.current_line_indent())?;
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines {
-                    self.consume_line_end_required()?;
-                }
-            } else if self.starts_sequence_item() {
-                items.push(YamlValueNode::Sequence(
-                    self.parse_compact_sequence(indent + 2)?,
-                ));
-            } else if self.line_has_mapping_key() {
-                items.push(YamlValueNode::Mapping(
-                    self.parse_compact_mapping(indent + 2)?,
-                ));
-            } else {
-                let item = self.parse_inline_value(None, indent, true)?;
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines {
-                    self.consume_line_end_required()?;
-                }
-            }
+            items.push(self.parse_block_sequence_entry(indent)?);
             self.skip_blank_lines();
             if self.current_kind() == "eof"
                 || self.current_line_indent() != indent
@@ -951,6 +905,62 @@ impl YamlParser {
         })
     }
 
+    /// The entry at the `-` of a block sequence at `indent`.
+    fn parse_block_sequence_entry(&mut self, indent: usize) -> BackendResult<YamlValueNode> {
+        self.advance();
+        self.skip_inline_spaces();
+        let item = if self.current_kind() == "eof"
+            || self.current_char() == Some('\n')
+            || self.current_starts_comment()
+        {
+            self.parse_block_node_on_a_later_line(indent)?
+        } else if self.starts_sequence_item() {
+            return Ok(YamlValueNode::Sequence(
+                self.parse_compact_sequence(indent + 2)?,
+            ));
+        } else if self.line_has_mapping_key() {
+            return Ok(YamlValueNode::Mapping(
+                self.parse_compact_mapping(indent + 2)?,
+            ));
+        } else {
+            self.parse_inline_value(None, indent, true)?
+        };
+        if !Self::value_owns_following_lines(&item) {
+            self.consume_line_end_required()?;
+        }
+        Ok(item)
+    }
+
+    /// The node after an indicator or node properties that end their line,
+    /// in a block collection at `indent`: the next line with content holds
+    /// it if that line is indented more than `indent`. A block sequence at
+    /// `indent` holds it too, unless the collection is that sequence, where
+    /// the line is its next entry. Otherwise the node is empty.
+    fn parse_block_node_on_a_later_line(&mut self, indent: usize) -> BackendResult<YamlValueNode> {
+        self.consume_inline_comment_and_line_break();
+        self.skip_blank_lines();
+        self.consume_line_start_tabs()?;
+        if self.current_kind() == "eof" {
+            return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
+                null_plain_scalar(),
+            )));
+        }
+        let next_indent = self.current_line_indent();
+        let in_sequence = self
+            .open_blocks
+            .last()
+            .is_some_and(|block| block.kind == YamlBlockKind::Sequence && block.indent == indent);
+        if next_indent == indent && !in_sequence && self.starts_sequence_item() {
+            return Ok(YamlValueNode::Sequence(self.parse_block_sequence(indent)?));
+        }
+        if next_indent <= indent {
+            return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
+                null_plain_scalar(),
+            )));
+        }
+        self.parse_block_node(next_indent)
+    }
+
     fn parse_compact_sequence(&mut self, indent: usize) -> BackendResult<YamlSequenceNode> {
         let start = self.mark();
         self.enter_block(indent, YamlBlockKind::Sequence);
@@ -964,58 +974,7 @@ impl YamlParser {
             if !self.starts_sequence_item() {
                 break;
             }
-            self.advance();
-            if matches!(self.current_char(), Some(' ' | '\t')) {
-                self.skip_inline_spaces();
-            }
-            if self.current_starts_comment() {
-                while !matches!(self.current_char(), None | Some('\n')) {
-                    self.advance();
-                }
-                if self.current_char() == Some('\n') {
-                    self.advance();
-                }
-                self.skip_blank_lines();
-                if self.is_line_start() && self.current_char() == Some('\t') {
-                    self.consume_line_start_tabs()?;
-                }
-                let item = if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                    YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
-                } else {
-                    self.parse_block_node(self.current_line_indent())?
-                };
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines && self.current_kind() != "eof" {
-                    self.consume_line_end_required()?;
-                }
-            } else if self.current_kind() == "eof" || self.current_char() == Some('\n') {
-                if self.current_char() == Some('\n') {
-                    self.advance();
-                }
-                self.skip_blank_lines();
-                let item = self.parse_block_node(self.current_line_indent())?;
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines {
-                    self.consume_line_end_required()?;
-                }
-            } else if self.starts_sequence_item() {
-                items.push(YamlValueNode::Sequence(
-                    self.parse_compact_sequence(indent + 2)?,
-                ));
-            } else if self.line_has_mapping_key() {
-                items.push(YamlValueNode::Mapping(
-                    self.parse_compact_mapping(indent + 2)?,
-                ));
-            } else {
-                let item = self.parse_inline_value(None, indent, true)?;
-                let owns_following_lines = Self::value_owns_following_lines(&item);
-                items.push(item);
-                if !owns_following_lines {
-                    self.consume_line_end_required()?;
-                }
-            }
+            items.push(self.parse_block_sequence_entry(indent)?);
             self.skip_blank_lines();
             if self.current_kind() == "eof"
                 || self.current_line_indent() < indent
@@ -1038,8 +997,8 @@ impl YamlParser {
         let mut entries = Vec::new();
         loop {
             let entry_start = self.mark();
-            let explicit_key =
-                self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '\n'));
+            let explicit_key = self.current_char() == Some('?')
+                && (matches!(self.peek_char(1), Some(' ' | '\n')) || self.next_is_end_of_input());
             let key = if explicit_key {
                 self.parse_explicit_key(indent)?
             } else {
@@ -1088,8 +1047,8 @@ impl YamlParser {
             }
             first_entry = false;
             let entry_start = self.mark();
-            let explicit_key =
-                self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '\n'));
+            let explicit_key = self.current_char() == Some('?')
+                && (matches!(self.peek_char(1), Some(' ' | '\n')) || self.next_is_end_of_input());
             let key = if explicit_key {
                 self.parse_explicit_key(indent)?
             } else {
@@ -1161,20 +1120,7 @@ impl YamlParser {
             return self.parse_mapping_value(indent, allow_inline_compact_sequence);
         }
         if matches!(self.current_kind(), "eof") || self.current_char() == Some('\n') {
-            if self.current_char() == Some('\n') {
-                self.advance();
-            }
-            self.skip_blank_lines();
-            self.consume_line_start_tabs()?;
-            if self.starts_sequence_item() && self.current_line_indent() == indent {
-                return Ok(YamlValueNode::Sequence(self.parse_block_sequence(indent)?));
-            }
-            if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                    null_plain_scalar(),
-                )));
-            }
-            return self.parse_block_node(self.current_line_indent());
+            return self.parse_block_node_on_a_later_line(indent);
         }
         self.parse_inline_value(None, indent, true)
     }
@@ -1185,25 +1131,7 @@ impl YamlParser {
         allow_inline_compact_sequence: bool,
     ) -> BackendResult<YamlValueNode> {
         if self.current_starts_comment() {
-            while !matches!(self.current_char(), None | Some('\n')) {
-                self.advance();
-            }
-            if self.current_char() == Some('\n') {
-                self.advance();
-            }
-            self.skip_blank_lines();
-            if self.is_line_start() && self.current_char() == Some('\t') {
-                self.consume_line_start_tabs()?;
-            }
-            if self.starts_sequence_item() && self.current_line_indent() == indent {
-                return Ok(YamlValueNode::Sequence(self.parse_block_sequence(indent)?));
-            }
-            if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                    null_plain_scalar(),
-                )));
-            }
-            return self.parse_block_node(self.current_line_indent());
+            return self.parse_block_node_on_a_later_line(indent);
         }
         if self.starts_sequence_item() {
             if self.is_line_start() && self.current_line_indent() == indent {
@@ -1224,25 +1152,7 @@ impl YamlParser {
         if matches!(self.current_char(), Some(' ' | '\t')) {
             self.skip_inline_spaces();
             if self.current_starts_comment() {
-                while !matches!(self.current_char(), None | Some('\n')) {
-                    self.advance();
-                }
-                if self.current_char() == Some('\n') {
-                    self.advance();
-                }
-                self.skip_blank_lines();
-                if self.is_line_start() && self.current_char() == Some('\t') {
-                    self.consume_line_start_tabs()?;
-                }
-                if self.starts_sequence_item() && self.current_line_indent() == indent {
-                    return Ok(YamlValueNode::Sequence(self.parse_block_sequence(indent)?));
-                }
-                if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                    return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                        null_plain_scalar(),
-                    )));
-                }
-                return self.parse_block_node(self.current_line_indent());
+                return self.parse_block_node_on_a_later_line(indent);
             }
             if self.starts_sequence_item() {
                 if self.is_line_start() && self.current_line_indent() == indent {
@@ -1263,22 +1173,7 @@ impl YamlParser {
             return self.parse_inline_value(None, indent, true);
         }
         if self.current_kind() == "eof" || self.current_char() == Some('\n') {
-            if self.current_char() == Some('\n') {
-                self.advance();
-            }
-            self.skip_blank_lines();
-            if self.is_line_start() && self.current_char() == Some('\t') {
-                self.consume_line_start_tabs()?;
-            }
-            if self.starts_sequence_item() && self.current_line_indent() == indent {
-                return Ok(YamlValueNode::Sequence(self.parse_block_sequence(indent)?));
-            }
-            if self.current_kind() == "eof" || self.current_line_indent() <= indent {
-                return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
-                    null_plain_scalar(),
-                )));
-            }
-            return self.parse_block_node(self.current_line_indent());
+            return self.parse_block_node_on_a_later_line(indent);
         }
         self.parse_inline_value(None, indent, true)
     }
@@ -1289,32 +1184,11 @@ impl YamlParser {
         if matches!(self.current_char(), Some(' ' | '\t')) {
             self.skip_inline_spaces();
         }
-        let value = if self.current_starts_comment() {
-            while !matches!(self.current_char(), None | Some('\n')) {
-                self.advance();
-            }
-            if self.current_char() == Some('\n') {
-                self.advance();
-            }
-            self.skip_blank_lines();
-            if self.is_line_start() && self.current_char() == Some('\t') {
-                self.consume_line_start_tabs()?;
-            }
-            if self.current_kind() == "eof" || self.current_char() == Some(':') {
-                YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
-            } else {
-                self.parse_block_node(self.current_line_indent())?
-            }
-        } else if self.current_kind() == "eof" || self.current_char() == Some('\n') {
-            if self.current_char() == Some('\n') {
-                self.advance();
-            }
-            self.skip_blank_lines();
-            if self.current_kind() == "eof" || self.current_char() == Some(':') {
-                YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
-            } else {
-                self.parse_block_node(self.current_line_indent())?
-            }
+        let value = if self.current_starts_comment()
+            || self.current_kind() == "eof"
+            || self.current_char() == Some('\n')
+        {
+            self.parse_block_node_on_a_later_line(indent)?
         } else if self.starts_sequence_item() {
             YamlValueNode::Sequence(self.parse_compact_sequence(indent + 2)?)
         } else if self.line_has_mapping_key() {
@@ -1346,24 +1220,7 @@ impl YamlParser {
             return Err(self.block_sequence_not_allowed_error());
         }
         if decorated.is_some() && self.decorator_line_break_ahead() {
-            self.consume_inline_comment_and_line_break();
-            self.skip_blank_lines();
-            self.consume_line_start_tabs()?;
-            let has_nested_value = self.current_kind() != "eof"
-                && (self.current_line_indent() > parent_indent
-                    || (self.current_line_indent() == parent_indent
-                        && self.starts_sequence_item()));
-            let value = if has_nested_value {
-                self.parse_block_node(self.current_line_indent())?
-            } else {
-                YamlValueNode::Scalar(YamlScalarNode::Plain(YamlPlainScalarNode {
-                    span: SourceSpan::point(0, 0),
-                    chunks: vec![YamlChunk::Text(YamlTextChunkNode {
-                        span: SourceSpan::point(0, 0),
-                        value: "null".to_owned(),
-                    })],
-                }))
-            };
+            let value = self.parse_block_node_on_a_later_line(parent_indent)?;
             return wrap_decorators(decorated, value);
         }
         if decorated.is_some() && self.inline_value_terminator(stop_chars) {
