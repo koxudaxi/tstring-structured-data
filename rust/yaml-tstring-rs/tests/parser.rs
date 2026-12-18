@@ -396,3 +396,39 @@ fn leaves_keys_that_depend_on_interpolations_to_render_time() {
     )]);
     check_template(&alias).expect("expected the alias key to be left to rendering");
 }
+
+#[test]
+fn treats_a_colon_at_the_end_of_the_input_as_a_mapping_indicator() {
+    let parse = |source: &str| {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        check_template(&template).unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+        parse_template(&template).unwrap().documents.remove(0).value
+    };
+
+    for source in ["x:", ":", "a: 1\nb:"] {
+        assert!(
+            matches!(parse(source), YamlValueNode::Mapping(_)),
+            "{source:?}"
+        );
+    }
+    let YamlValueNode::Mapping(outer) = parse("a:\n  b:") else {
+        panic!("expected a mapping");
+    };
+    assert!(matches!(outer.entries[0].value, YamlValueNode::Mapping(_)));
+    let YamlValueNode::Sequence(sequence) = parse("- a:") else {
+        panic!("expected a sequence");
+    };
+    assert!(matches!(sequence.items[0], YamlValueNode::Mapping(_)));
+
+    for source in ["a: b:", "url: http:"] {
+        let template =
+            TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
+        let error = check_template(&template).expect_err("expected a YAML parse failure");
+        assert_eq!(
+            error.message,
+            "Unexpected ':' after a YAML value; quote the whole value, or put the nested mapping on its own indented line.",
+            "{source:?}"
+        );
+    }
+}

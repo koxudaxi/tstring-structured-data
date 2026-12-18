@@ -1372,6 +1372,22 @@ def test_yaml_mapping_keys_must_be_unique() -> None:
     }
 
 
+def test_yaml_colon_at_the_end_of_the_input_is_a_mapping_indicator() -> None:
+    name = "web"
+
+    assert render_data(Template("a: 1\nb:")) == {"a": 1, "b": None}
+    assert render_data(Template("a:\n  b:")) == {"a": {"b": None}}
+    assert render_data(Template("- a:")) == [{"a": None}]
+    assert render_data(Template("x:")) == {"x": None}
+    assert render_data(Template(":")) == {None: None}
+    assert render_data(Template("a::")) == {"a:": None}
+    assert render_data(t"name: {name}\nimage:") == {"name": "web", "image": None}
+    assert render_text(t"name: {name}\nimage:") == 'name: "web"\nimage: null'
+
+    with pytest.raises(TemplateParseError, match="Unexpected ':' after a YAML value"):
+        render_data(Template("url: http:"))
+
+
 def test_yaml_requires_a_template_object() -> None:
     with pytest.raises(
         TypeError,

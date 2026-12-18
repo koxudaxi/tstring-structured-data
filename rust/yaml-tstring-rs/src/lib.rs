@@ -693,6 +693,14 @@ impl YamlParser {
             )
     }
 
+    /// Whether the current item is the last one before the end of the input.
+    fn next_is_end_of_input(&self) -> bool {
+        matches!(
+            self.items.get(self.index + 1),
+            Some(StreamItem::Eof { .. }) | None
+        )
+    }
+
     fn peek_char(&self, offset: usize) -> Option<char> {
         self.items
             .get(self.index + offset)
@@ -1803,7 +1811,8 @@ impl YamlParser {
             }
             if stop_chars.is_some_and(|chars| chars.contains(&ch)) {
                 let colon_without_separator = ch == ':'
-                    && !matches!(self.peek_char(1), Some(' ' | '\t' | '\n' | ',' | ']' | '}'));
+                    && !matches!(self.peek_char(1), Some(' ' | '\t' | '\n' | ',' | ']' | '}'))
+                    && !self.next_is_end_of_input();
                 if !colon_without_separator
                     && (!key_mode || matches!(self.peek_char(1), Some(' ' | '\t' | '\n')))
                 {
@@ -1813,16 +1822,19 @@ impl YamlParser {
             if !key_mode
                 && stop_chars.is_some()
                 && ch == ':'
-                && matches!(self.peek_char(1), Some(' ' | '\n' | ',' | ']' | '}'))
+                && (matches!(self.peek_char(1), Some(' ' | '\n' | ',' | ']' | '}'))
+                    || self.next_is_end_of_input())
             {
                 break;
             }
-            // A plain scalar cannot contain ':' followed by whitespace or a
-            // line break: that ':' is a mapping indicator.
+            // A plain scalar cannot contain ':' followed by whitespace, a
+            // line break or the end of the input: that ':' is a mapping
+            // indicator.
             if !key_mode
                 && stop_chars.is_none()
                 && ch == ':'
-                && matches!(self.peek_char(1), Some(' ' | '\t' | '\r' | '\n'))
+                && (matches!(self.peek_char(1), Some(' ' | '\t' | '\r' | '\n'))
+                    || self.next_is_end_of_input())
             {
                 break;
             }
