@@ -40,8 +40,17 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
-          PR_JSON=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json number,title,body,state,baseRefName,labels)
-          MERGED=$(jq -r '.state == "MERGED" and .baseRefName == "main"' <<<"$PR_JSON")
+          PR_JSON=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json number,title,body,state,mergeCommit,labels)
+          # A stacked PR keeps its parent branch as base after the stack merges, so ask
+          # whether main holds the merge commit instead of reading the base branch.
+          MERGED=false
+          MERGE_SHA=$(jq -r 'if .state == "MERGED" then .mergeCommit.oid // "" else "" end' <<<"$PR_JSON")
+          if [ -n "$MERGE_SHA" ]; then
+            STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/$MERGE_SHA...main" --jq '.status')
+            if [ "$STATUS" = "identical" ] || [ "$STATUS" = "ahead" ]; then
+              MERGED=true
+            fi
+          fi
           ANALYZED=$(jq -r '[.labels[].name] | index("breaking-change-analyzed") != null' <<<"$PR_JSON")
           if [ "$MERGED" = "true" ] && [ "$ANALYZED" = "false" ]; then
             echo "analyze=true" >> "$GITHUB_OUTPUT"
