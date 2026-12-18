@@ -380,6 +380,11 @@ fn json_parse_errors_name_common_mistakes() {
             &["[", ", /* note */ 2]"],
             "Comments are not allowed in JSON.",
         ),
+        (&["[/*{*/ ", "]"], "Comments are not allowed in JSON."),
+        (
+            &["{\"a\": //TODO: fix\n", "}"],
+            "Comments are not allowed in JSON.",
+        ),
         (
             &["{\"a\": Hello ", "}"],
             "Bare JSON text cannot contain whitespace; put the whole value in double quotes.",

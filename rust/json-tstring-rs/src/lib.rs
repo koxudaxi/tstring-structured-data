@@ -630,6 +630,9 @@ impl JsonParser {
                 continue;
             }
             if matches!(self.current_char(), Some('"' | '{' | '[' | ':')) {
+                if !saw_interpolation && self.starts_comment_at(start_index) {
+                    return Err(self.error_at(start_index, COMMENT_MESSAGE));
+                }
                 return Err(self.error("Invalid promoted JSON fragment content."));
             }
             if let Some(ch) = self.current_char() {
