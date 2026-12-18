@@ -10,8 +10,8 @@ use tstring_yaml::{
     YamlAliasNode, YamlAnchorDefinition, YamlAnchoredNode, YamlChunk, YamlFragments,
     YamlInterpolationNode, YamlInterpolations, YamlKeyNode, YamlKeySource, YamlKeyValue,
     YamlMappingKeys, YamlMappingNode, YamlMaterializer, YamlPlainScalarNode, YamlProfile,
-    YamlScalarNode, YamlStreamNode, YamlValueNode, normalize_flow_key_text, parse_tag_directives,
-    payload_error, resolve_anchor_definition, scalar_node, yaml_chunks_have_interpolation,
+    YamlScalarNode, YamlStreamNode, YamlValueNode, parse_tag_directives, payload_error,
+    resolve_anchor_definition, scalar_node, yaml_chunks_have_interpolation,
 };
 
 pub struct YamlRenderOutput {
@@ -1141,7 +1141,6 @@ fn render_mapping<'t>(
         for entry in &node.entries {
             let key = render_key(py, prepared, profile, &entry.key, indent, validation, plan)?;
             keys.insert(key.node, Some(&entry.key.span))?;
-            let rendered_key = normalize_flow_key_text(key.text);
             let rendered_value = render_value(
                 py,
                 prepared,
@@ -1153,7 +1152,7 @@ fn render_mapping<'t>(
                 CollectionRenderContext::FlowRequired,
                 ValidationMode::Text,
             )?;
-            entries.push(format!("{}: {}", rendered_key, rendered_value.text));
+            entries.push(format!("{}: {}", key.text, rendered_value.text));
         }
         return Ok(RenderedYamlValue::flow(
             format!("{{ {} }}", entries.join(", ")),

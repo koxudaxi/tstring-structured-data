@@ -251,7 +251,7 @@ fn formats_explicit_complex_keys_as_flow_when_required() {
 }
 
 #[test]
-fn reads_a_question_mark_at_the_start_of_a_flow_key_as_the_explicit_key_indicator() {
+fn reads_a_flow_question_mark_as_the_explicit_key_indicator_only_before_a_separator() {
     let format = |source: &str| {
         let template =
             TemplateInput::from_segments(vec![TemplateSegment::StaticText(source.to_owned())]);
@@ -260,11 +260,16 @@ fn reads_a_question_mark_at_the_start_of_a_flow_key_as_the_explicit_key_indicato
 
     for (source, formatted) in [
         (
-            "{?x: 1, ??y: 2, \"?z\": 3}\n",
-            "{ x: 1, ? ?y: 2, \"?z\": 3 }",
+            "{?x: 1, ??y: 2, ? ?z: 3, \"?w\": 4}\n",
+            "{ ?x: 1, ??y: 2, ?z: 3, \"?w\": 4 }",
         ),
-        ("{?x, ?}\n", "{ x: null, null: null }"),
-        ("[?x: 1, ?y, ? z: 2]\n", "[ { x: 1 }, ?y, { z: 2 } ]"),
+        ("{ ?foo: bar,\nbar: 42\n}\n", "{ ?foo: bar, bar: 42 }"),
+        ("{?x, ?, ?: 1}\n", "{ ?x: null, null: null, ?: 1 }"),
+        ("{? # c\n  x: 1}\n", "{ x: 1 }"),
+        (
+            "[?x: 1, ?y, ? z, ? w: 2, ?]\n",
+            "[ { ?x: 1 }, ?y, { z: null }, { w: 2 }, { null: null } ]",
+        ),
     ] {
         assert_eq!(format(source), formatted, "{source:?}");
         assert_eq!(format(formatted), formatted, "{formatted:?}");
@@ -395,7 +400,7 @@ fn checks_duplicate_mapping_keys_that_contain_no_interpolation() {
         ("<<: {a: 1}\n<<: {b: 2}\n", "\"<<\"", 11),
         ("<<: {a: 1}\n!local \"<<\": {b: 2}\n", "\"<<\"", 11),
         (": a\n: b\n", "null", 4),
-        ("{?x: 1, x: 2}\n", "\"x\"", 8),
+        ("{? x: 1, x: 2}\n", "\"x\"", 9),
         (
             "%TAG !e! tag:example.com,2020:\n%TAG !f! tag:example.com,2020:fl\n---\n!e!flavor \"x\": 1\n!f!avor \"x\": 2\n",
             "!<tag:example.com,2020:flavor> \"x\"",
@@ -427,6 +432,7 @@ fn compares_yaml_mapping_keys_as_nodes() {
         "base: &b {x: 1}\nd:\n  <<: *b\n  x: 2\n",
         "a: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: [*a, *b]\n  x: 3\n",
         "{\"?x\": 1, x: 2}\n",
+        "{?x: 1, x: 2}\n",
         "{?x, ??x}\n",
         "a: 1\nb:\n  a: 2\n",
         "---\na: 1\n---\na: 2\n",

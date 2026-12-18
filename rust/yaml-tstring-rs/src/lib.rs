@@ -1350,40 +1350,34 @@ impl YamlParser {
 
     fn parse_flow_sequence_item(&mut self) -> BackendResult<YamlValueNode> {
         let entry_start = self.mark();
-        let explicit =
-            self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '[' | '{'));
-        // `?x` alone is a plain scalar, but `?x: v` is the pair `? x: v`, as
-        // in a flow mapping.
-        let question = !explicit && self.current_char() == Some('?');
-        let restart = (self.index, self.stopped_block.clone());
-        let mut key_value = if explicit {
+        let explicit = self.starts_flow_explicit_key();
+        let key_value = if explicit {
             self.parse_flow_explicit_key(&[':', ',', ']'])?
         } else {
             self.parse_inline_value(Some(&[':', ',', ']']), 0, false)?
         };
-        let mut saw_line_break = self.skip_flow_separation_with_breaks();
-        if question && self.current_char() == Some(':') {
-            (self.index, self.stopped_block) = restart;
-            key_value = self.parse_flow_explicit_key(&[':', ',', ']'])?;
-            saw_line_break = self.skip_flow_separation_with_breaks();
-        }
-        if self.current_char() != Some(':') {
-            if explicit {
-                return Err(self.error("Expected ':' in YAML template."));
-            }
+        let saw_line_break = self.skip_flow_separation_with_breaks();
+        let has_value = self.current_char() == Some(':');
+        if !has_value && !explicit {
             return Ok(key_value);
         }
-        if saw_line_break {
+        if has_value && saw_line_break {
             return Err(self.error("Expected ':' in YAML template."));
         }
 
+        // An entry with a key is a single-pair mapping; `? key` alone has an
+        // empty value.
         let key = self.classify_key_value(entry_start.clone(), key_value);
-        self.parse_key_value_separator()?;
-        self.skip_flow_separation();
-        let value = if matches!(self.current_char(), Some(',' | ']')) {
-            YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+        let value = if has_value {
+            self.parse_key_value_separator()?;
+            self.skip_flow_separation();
+            if matches!(self.current_char(), Some(',' | ']')) {
+                YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
+            } else {
+                self.parse_inline_value(Some(&[',', ']']), 0, false)?
+            }
         } else {
-            self.parse_inline_value(Some(&[',', ']']), 0, false)?
+            YamlValueNode::Scalar(YamlScalarNode::Plain(null_plain_scalar()))
         };
         let pair_span = self.span_from(entry_start);
         Ok(YamlValueNode::Mapping(YamlMappingNode {
@@ -1461,7 +1455,7 @@ impl YamlParser {
 
     fn parse_flow_key(&mut self) -> BackendResult<YamlKeyNode> {
         let start = self.mark();
-        let value = if self.current_char() == Some('?') {
+        let value = if self.starts_flow_explicit_key() {
             self.parse_flow_explicit_key(&[':', ',', '}'])?
         } else {
             self.parse_inline_value(Some(&[':', ',', '}']), 0, false)?
@@ -1469,12 +1463,21 @@ impl YamlParser {
         Ok(self.classify_key_value(start, value))
     }
 
-    /// The key after the explicit-key indicator `?` of a flow entry. In flow
-    /// collections `?` at the start of a key is always the indicator, so
-    /// `{?x: 1}` is `{? x: 1}`; with no key after it the key is null.
+    /// Whether the current `?` of a flow entry is the explicit-key indicator:
+    /// it is when a space, a tab, a line break, the end of the input or a
+    /// flow indicator follows it. Otherwise it starts a plain scalar, so the
+    /// key of `{?x: 1}` is `?x`.
+    fn starts_flow_explicit_key(&self) -> bool {
+        self.current_char() == Some('?')
+            && (self.separates_indicator_at(self.index + 1)
+                || matches!(self.peek_char(1), Some(',' | '[' | ']' | '{' | '}')))
+    }
+
+    /// The key after the explicit-key indicator `?` of a flow entry; with no
+    /// key after it the key is empty.
     fn parse_flow_explicit_key(&mut self, stop_chars: &[char]) -> BackendResult<YamlValueNode> {
         self.consume_char('?')?;
-        self.skip_inline_spaces();
+        self.skip_flow_separation();
         if self
             .current_char()
             .is_some_and(|ch| stop_chars.contains(&ch) || matches!(ch, ']' | '}'))
@@ -2576,7 +2579,6 @@ fn format_yaml_mapping(
                 }
                 _ => format_yaml_key(template, &entry.key)?,
             };
-            let rendered_key = normalize_flow_key_text(rendered_key);
             let rendered_value = format_yaml_value(
                 template,
                 &entry.value,
@@ -2838,17 +2840,6 @@ fn push_yaml_section(output: &mut String, section: String) {
         output.push('\n');
     }
     output.push_str(&section);
-}
-
-/// The text of a flow mapping key. In a flow collection `?` at the start of
-/// a key is the explicit-key indicator, so a key whose text starts with `?`
-/// is written after one: `?x` is `? ?x`.
-#[must_use]
-pub fn normalize_flow_key_text(rendered_key: String) -> String {
-    if rendered_key.starts_with('?') {
-        return format!("? {rendered_key}");
-    }
-    rendered_key
 }
 
 fn interpolation_raw_source(
