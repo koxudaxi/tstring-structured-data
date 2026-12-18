@@ -1,14 +1,13 @@
 //! Builds saphyr nodes from parsed YAML templates.
 //!
 //! Rendering and `check_template` both use this module, so the value of a
-//! node, and the rule that the keys of a mapping are unique, have one
-//! implementation. Rendering supplies the interpolation values through
-//! [`YamlInterpolations`]; `check_template` has none and only evaluates the
-//! keys that do not depend on them.
+//! node, and the rule that the keys of a mapping are unique
+//! ([`YamlMappingKeys`]), have one implementation. Rendering supplies the
+//! interpolation values through [`YamlInterpolations`]; `check_template` has
+//! none and only evaluates the keys that do not depend on them.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use saphyr::{LoadableYamlNode, MappingOwned, ScalarOwned, YamlOwned};
 use saphyr_parser::{ScalarStyle, Tag};
@@ -17,8 +16,8 @@ use tstring_syntax::{BackendError, BackendResult, SourceSpan};
 use crate::{
     YamlBlockScalarNode, YamlChunk, YamlDecoratedNode, YamlInterpolationNode, YamlKeyNode,
     YamlKeyValue, YamlMappingNode, YamlScalarNode, YamlSequenceNode, YamlTagNode, YamlValueNode,
-    canonical_core_tag_handle, is_empty_tagged_scalar, scalar_text_for_core_tagged_value,
-    scalar_text_for_tagged_value,
+    canonical_core_tag_handle, is_empty_tagged_scalar, is_merge_key,
+    scalar_text_for_core_tagged_value, scalar_text_for_tagged_value,
 };
 
 /// The text that the interpolations of a template contribute to scalars,
@@ -32,13 +31,23 @@ pub trait YamlFragments {
 /// What the interpolations of a template contribute to the nodes that
 /// [`YamlMaterializer`] builds.
 pub trait YamlInterpolations: YamlFragments {
-    /// The YAML node that the formatted text of a whole-node interpolation
+    /// The YAML node that the formatted text of a whole-value interpolation
     /// holds, if the interpolation is formatted as YAML.
     fn payload(&mut self, node: &YamlInterpolationNode) -> BackendResult<Option<YamlValueNode>>;
 
-    /// The node of a whole-node interpolation without a payload; `key` is
-    /// true when the interpolation is a mapping key.
-    fn value(&mut self, node: &YamlInterpolationNode, key: bool) -> BackendResult<YamlOwned>;
+    /// The node of a whole-value interpolation without a payload.
+    fn value(&mut self, node: &YamlInterpolationNode) -> BackendResult<YamlOwned>;
+
+    /// The key that a whole-key interpolation stands for.
+    fn key(&mut self, node: &YamlInterpolationNode) -> BackendResult<YamlKeySource>;
+}
+
+/// What a whole-key interpolation stands for.
+pub enum YamlKeySource {
+    /// Formatted text read as a YAML node.
+    Payload(YamlValueNode),
+    /// A node built from the interpolation value.
+    Node(YamlOwned),
 }
 
 /// The interpolations as `check_template` sees them: not known yet.
@@ -65,26 +74,103 @@ impl YamlInterpolations for UnknownInterpolations {
         Err(Self::unknown())
     }
 
-    fn value(&mut self, _node: &YamlInterpolationNode, _key: bool) -> BackendResult<YamlOwned> {
+    fn value(&mut self, _node: &YamlInterpolationNode) -> BackendResult<YamlOwned> {
+        Err(Self::unknown())
+    }
+
+    fn key(&mut self, _node: &YamlInterpolationNode) -> BackendResult<YamlKeySource> {
         Err(Self::unknown())
     }
 }
 
-/// Builds the nodes of one YAML document, in document order, so that an
-/// alias resolves to the node its anchor last named.
-pub struct YamlMaterializer<'a> {
-    directives: &'a HashMap<String, String>,
-    anchors: HashMap<String, YamlOwned>,
+/// An anchored node of a document whose node is built only when an alias
+/// needs it. Text rendering writes aliases as they are, so it keeps the
+/// definitions instead of building every anchored node.
+pub struct YamlAnchorDefinition<'t> {
+    name: String,
+    node: YamlAnchoredNode<'t>,
+    visible: usize,
+    built: Option<YamlOwned>,
 }
 
-impl<'a> YamlMaterializer<'a> {
+/// The template node of a [`YamlAnchorDefinition`].
+pub enum YamlAnchoredNode<'t> {
+    Borrowed(&'t YamlValueNode),
+    Owned(Box<YamlValueNode>),
+}
+
+impl<'t> YamlAnchorDefinition<'t> {
+    /// The anchor `name` on `node`; `visible` is the number of definitions
+    /// that precede `node` in the document, which its aliases may refer to.
+    #[must_use]
+    pub fn new(name: String, node: YamlAnchoredNode<'t>, visible: usize) -> Self {
+        Self {
+            name,
+            node,
+            visible,
+            built: None,
+        }
+    }
+}
+
+/// The node of the last definition named `name` in `definitions`, built with
+/// the definitions that were visible where it was defined.
+pub fn resolve_anchor_definition<S: YamlInterpolations>(
+    definitions: &mut [YamlAnchorDefinition<'_>],
+    source: &mut S,
+    directives: &HashMap<String, String>,
+    name: &str,
+) -> BackendResult<Option<YamlOwned>> {
+    let Some(index) = definitions
+        .iter()
+        .rposition(|definition| definition.name == name)
+    else {
+        return Ok(None);
+    };
+    let (earlier, rest) = definitions.split_at_mut(index);
+    let definition = &mut rest[0];
+    if definition.built.is_none() {
+        let visible = definition.visible.min(index);
+        let node = match &definition.node {
+            YamlAnchoredNode::Borrowed(node) => node,
+            YamlAnchoredNode::Owned(node) => node.as_ref(),
+        };
+        let built = YamlMaterializer::with_definitions(directives, &mut earlier[..visible])
+            .value(source, node)?;
+        definition.built = Some(built);
+    }
+    Ok(definition.built.clone())
+}
+
+/// Builds the nodes of one YAML document, in document order, so that an
+/// alias resolves to the node its anchor last named.
+pub struct YamlMaterializer<'a, 'd, 't> {
+    directives: &'a HashMap<String, String>,
+    anchors: HashMap<String, YamlOwned>,
+    definitions: &'d mut [YamlAnchorDefinition<'t>],
+}
+
+impl<'a> YamlMaterializer<'a, 'static, 'static> {
     /// `directives` maps the `%TAG` handles of the document to their prefixes
     /// (see [`parse_tag_directives`]).
     #[must_use]
     pub fn new(directives: &'a HashMap<String, String>) -> Self {
+        YamlMaterializer::with_definitions(directives, &mut [])
+    }
+}
+
+impl<'a, 'd, 't> YamlMaterializer<'a, 'd, 't> {
+    /// Like [`YamlMaterializer::new`], for nodes whose aliases may also refer
+    /// to `definitions`: anchors defined before them in the document.
+    #[must_use]
+    pub fn with_definitions(
+        directives: &'a HashMap<String, String>,
+        definitions: &'d mut [YamlAnchorDefinition<'t>],
+    ) -> Self {
         Self {
             directives,
             anchors: HashMap::new(),
+            definitions,
         }
     }
 
@@ -98,7 +184,10 @@ impl<'a> YamlMaterializer<'a> {
             YamlValueNode::Decorated(node) => self.decorated(source, node),
             YamlValueNode::Mapping(node) => self.mapping(source, node),
             YamlValueNode::Sequence(node) => self.sequence(source, node),
-            YamlValueNode::Interpolation(node) => self.interpolation(source, node, false),
+            YamlValueNode::Interpolation(node) => match source.payload(node)? {
+                Some(payload) => self.payload(source, &payload, &node.span),
+                None => source.value(node),
+            },
             YamlValueNode::Scalar(node) => self.scalar(source, node),
         }
     }
@@ -110,47 +199,24 @@ impl<'a> YamlMaterializer<'a> {
         node: &YamlKeyNode,
     ) -> BackendResult<YamlOwned> {
         match &node.value {
-            YamlKeyValue::Interpolation(value) => self.interpolation(source, value, true),
+            YamlKeyValue::Interpolation(value) => match source.key(value)? {
+                YamlKeySource::Payload(payload) => self.payload(source, &payload, &value.span),
+                YamlKeySource::Node(node) => Ok(node),
+            },
             YamlKeyValue::Scalar(value) => self.scalar(source, value),
             YamlKeyValue::Complex(value) => self.value(source, value),
         }
     }
 
-    /// Applies the mapping-key rule to every mapping in `node` without
-    /// building the values that no key depends on. Text rendering uses this,
-    /// as it builds no data.
-    pub fn check_keys<S: YamlInterpolations>(
+    /// The node of the formatted text of the interpolation at `span`.
+    fn payload<S: YamlInterpolations>(
         &mut self,
         source: &mut S,
-        node: &YamlValueNode,
-    ) -> BackendResult<()> {
-        match node {
-            YamlValueNode::Decorated(decorated) if decorated.anchor.is_some() => {
-                // An alias key needs the anchored node.
-                self.value(source, node)?;
-            }
-            YamlValueNode::Decorated(decorated) => self.check_keys(source, &decorated.value)?,
-            YamlValueNode::Mapping(mapping) => {
-                let mut keys = YamlMappingKeys::default();
-                for entry in &mapping.entries {
-                    let key = self.key(source, &entry.key)?;
-                    keys.insert(key, &entry.key.span)?;
-                    self.check_keys(source, &entry.value)?;
-                }
-            }
-            YamlValueNode::Sequence(sequence) => {
-                for item in &sequence.items {
-                    self.check_keys(source, item)?;
-                }
-            }
-            YamlValueNode::Interpolation(node) => {
-                if let Some(payload) = source.payload(node)? {
-                    self.check_keys(source, &payload)?;
-                }
-            }
-            YamlValueNode::Scalar(_) => {}
-        }
-        Ok(())
+        payload: &YamlValueNode,
+        span: &SourceSpan,
+    ) -> BackendResult<YamlOwned> {
+        self.value(source, payload)
+            .map_err(|error| payload_error(error, span))
     }
 
     fn scalar<S: YamlInterpolations>(
@@ -161,7 +227,7 @@ impl<'a> YamlMaterializer<'a> {
         match node {
             YamlScalarNode::Alias(node) => {
                 let name = assemble_chunks(source, &node.chunks, true)?;
-                self.resolve_alias(&name)
+                self.resolve_alias(source, &name)
             }
             YamlScalarNode::Block(node) => block_scalar(source, node),
             YamlScalarNode::DoubleQuoted(node) => {
@@ -234,7 +300,7 @@ impl<'a> YamlMaterializer<'a> {
         let mut mapping = MappingOwned::new();
         for entry in &node.entries {
             let key = self.key(source, &entry.key)?;
-            keys.insert(key.clone(), &entry.key.span)?;
+            keys.insert(key.clone(), Some(&entry.key.span))?;
             let value = self.value(source, &entry.value)?;
             mapping.insert(key, value);
         }
@@ -253,54 +319,81 @@ impl<'a> YamlMaterializer<'a> {
             .map(YamlOwned::Sequence)
     }
 
-    fn interpolation<S: YamlInterpolations>(
+    fn resolve_alias<S: YamlInterpolations>(
         &mut self,
         source: &mut S,
-        node: &YamlInterpolationNode,
-        key: bool,
+        name: &str,
     ) -> BackendResult<YamlOwned> {
-        if let Some(payload) = source.payload(node)? {
-            return self.value(source, &payload);
+        if let Some(node) = self.anchors.get(name) {
+            return Ok(node.clone());
         }
-        source.value(node, key)
+        resolve_anchor_definition(self.definitions, source, self.directives, name)?.ok_or_else(
+            || {
+                BackendError::semantic(format!(
+                    "Rendered YAML contains unknown anchor {name:?} during data materialization."
+                ))
+            },
+        )
     }
+}
 
-    fn resolve_alias(&self, name: &str) -> BackendResult<YamlOwned> {
-        self.anchors.get(name).cloned().ok_or_else(|| {
-            BackendError::semantic(format!(
-                "Rendered YAML contains unknown anchor {name:?} during data materialization."
-            ))
-        })
+/// An error from the formatted text of the interpolation at `span`: its
+/// spans point into that text, so they are moved to the interpolation.
+#[must_use]
+pub fn payload_error(mut error: BackendError, span: &SourceSpan) -> BackendError {
+    for diagnostic in &mut error.diagnostics {
+        if diagnostic.span.is_some() {
+            diagnostic.span = Some(span.clone());
+        }
     }
+    error
 }
 
 /// The keys of one YAML mapping. YAML 1.2 requires them to be unique, and
 /// compares them as nodes, not as the Python values they become: `a` and
 /// `"a"` are the same string, while `1`, `1.0`, `true` and `"1"` are four
-/// different keys. An alias is the node it refers to. A merge key (`<<`) is
-/// an ordinary key here; its entries are merged when the data is normalized.
+/// different keys. An alias is the node it refers to, and tags compare by
+/// their full names. Every key that data normalization merges (`<<`, see
+/// [`crate::is_merge_key`]) is the same key, so a mapping has one at most.
 #[derive(Default)]
 pub struct YamlMappingKeys {
-    keys: HashMap<YamlOwned, ()>,
+    /// The keys of a small mapping, which a scan finds faster than a hash.
+    few: Vec<YamlOwned>,
+    many: HashSet<YamlOwned>,
 }
 
 impl YamlMappingKeys {
+    const FEW: usize = 16;
+
     /// Records `key`, written at `span`; fails if the mapping already has it.
-    pub fn insert(&mut self, key: YamlOwned, span: &SourceSpan) -> BackendResult<()> {
-        match self.keys.entry(node_identity(key)) {
-            Entry::Vacant(entry) => {
-                entry.insert(());
-                Ok(())
-            }
-            Entry::Occupied(entry) => Err(BackendError::semantic_at(
+    pub fn insert(&mut self, key: YamlOwned, span: Option<&SourceSpan>) -> BackendResult<()> {
+        let identity = if is_merge_key(&key) {
+            YamlOwned::Value(ScalarOwned::String("<<".to_owned()))
+        } else {
+            node_identity(key)
+        };
+        let duplicate = if self.many.is_empty() && self.few.len() < Self::FEW {
+            self.few.contains(&identity)
+        } else {
+            self.many.extend(self.few.drain(..));
+            self.many.contains(&identity)
+        };
+        if duplicate {
+            return Err(BackendError::semantic_at(
                 "tstring.semantic",
                 format!(
                     "Duplicate YAML mapping key {} cannot appear more than once in the same mapping.",
-                    key_label(entry.key())
+                    key_label(&identity)
                 ),
-                Some(span.clone()),
-            )),
+                span.cloned(),
+            ));
         }
+        if self.many.is_empty() {
+            self.few.push(identity);
+        } else {
+            self.many.insert(identity);
+        }
+        Ok(())
     }
 }
 
@@ -338,9 +431,20 @@ fn node_identity(node: YamlOwned) -> YamlOwned {
 }
 
 fn tagged_identity(tag: Tag, value: YamlOwned) -> YamlOwned {
-    let tag = Tag {
-        handle: canonical_core_tag_handle(&tag.handle).to_owned(),
-        suffix: tag.suffix,
+    // Handles and suffixes can split the same tag in different places
+    // (`%TAG !e! tag:example.com,2020:` and `%TAG !f! tag:example.com,2020:fl`
+    // make `!e!flavor` and `!f!avor` one tag), so compare the full name.
+    let mut name = canonical_core_tag_handle(&tag.handle).to_owned();
+    name.push_str(&tag.suffix);
+    let tag = match name.strip_prefix(CORE_TAG_PREFIX) {
+        Some(suffix) => Tag {
+            handle: CORE_TAG_PREFIX.to_owned(),
+            suffix: suffix.to_owned(),
+        },
+        None => Tag {
+            handle: name,
+            suffix: String::new(),
+        },
     };
     let value = &value;
     if tag.is_yaml_core_schema() {
@@ -402,15 +506,18 @@ fn key_label(key: &YamlOwned) -> String {
     }
 }
 
+/// The label of a tag of a key identity, whose name is in its handle.
 fn tag_label(tag: &Tag) -> String {
     if tag.is_yaml_core_schema() {
         format!("!!{}", tag.suffix)
-    } else if tag.handle.starts_with('!') && tag.handle.ends_with('!') {
-        format!("{}{}", tag.handle, tag.suffix)
+    } else if tag.handle.starts_with('!') {
+        tag.handle.clone()
     } else {
-        format!("!<{}{}>", tag.handle, tag.suffix)
+        format!("!<{}>", tag.handle)
     }
 }
+
+const CORE_TAG_PREFIX: &str = "tag:yaml.org,2002:";
 
 /// Maps the `%TAG` handles of a document to their prefixes.
 #[must_use]
@@ -451,6 +558,12 @@ pub fn materialize_tag<S: YamlFragments>(
     directives: &HashMap<String, String>,
 ) -> BackendResult<Tag> {
     let suffix = assemble_chunks(source, &tag.chunks, true)?;
+    if let Some(name) = suffix
+        .strip_prefix('<')
+        .and_then(|value| value.strip_suffix('>'))
+    {
+        return Ok(verbatim_tag(name));
+    }
     let mut tag = parse_materialized_tag(&format!("!{suffix}"));
     if let Some(prefix) = directives.get(&tag.handle) {
         tag.handle = prefix.clone();
@@ -463,26 +576,32 @@ pub fn materialize_tag<S: YamlFragments>(
     Ok(tag)
 }
 
-fn parse_materialized_tag(tag: &str) -> Tag {
-    if let Some(suffix) = tag.strip_prefix("tag:yaml.org,2002:") {
+/// A verbatim tag (`!<name>`): its name is already in full, so no `%TAG`
+/// handle applies to it.
+fn verbatim_tag(name: &str) -> Tag {
+    if let Some(suffix) = name.strip_prefix(CORE_TAG_PREFIX) {
         return Tag {
-            handle: "tag:yaml.org,2002:".to_owned(),
+            handle: CORE_TAG_PREFIX.to_owned(),
             suffix: suffix.to_owned(),
         };
     }
-    if let Some(inner) = tag
-        .strip_prefix("!<")
-        .and_then(|value| value.strip_suffix('>'))
-    {
-        if let Some(suffix) = inner.strip_prefix("tag:yaml.org,2002:") {
-            return Tag {
-                handle: "tag:yaml.org,2002:".to_owned(),
-                suffix: suffix.to_owned(),
-            };
-        }
+    if let Some(suffix) = name.strip_prefix('!') {
         return Tag {
             handle: "!".to_owned(),
-            suffix: inner.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+    }
+    Tag {
+        handle: name.to_owned(),
+        suffix: String::new(),
+    }
+}
+
+fn parse_materialized_tag(tag: &str) -> Tag {
+    if let Some(suffix) = tag.strip_prefix(CORE_TAG_PREFIX) {
+        return Tag {
+            handle: CORE_TAG_PREFIX.to_owned(),
+            suffix: suffix.to_owned(),
         };
     }
     if let Some(suffix) = tag.strip_prefix("!!") {
@@ -577,12 +696,29 @@ fn scalar<S: YamlFragments>(
     tag: Option<&Tag>,
 ) -> BackendResult<YamlOwned> {
     let has_interpolation = yaml_chunks_have_interpolation(chunks);
-    let mut text = assemble_chunks(source, chunks, false)?;
+    let text = assemble_chunks(source, chunks, false)?;
+    Ok(tagged_scalar_node(text, style, has_interpolation, tag))
+}
+
+/// The node of an untagged flow scalar written in `style`, whose chunks
+/// assemble to `text`; `has_interpolation` is true when an interpolation
+/// contributed to it, which makes a plain scalar a string.
+#[must_use]
+pub fn scalar_node(text: String, style: ScalarStyle, has_interpolation: bool) -> YamlOwned {
+    tagged_scalar_node(text, style, has_interpolation, None)
+}
+
+fn tagged_scalar_node(
+    mut text: String,
+    style: ScalarStyle,
+    has_interpolation: bool,
+    tag: Option<&Tag>,
+) -> YamlOwned {
     match style {
         ScalarStyle::Plain => {
             text = normalize_plain_scalar_text(text);
             if has_interpolation && tag.is_none() {
-                return Ok(YamlOwned::Value(ScalarOwned::String(text)));
+                return YamlOwned::Value(ScalarOwned::String(text));
             }
         }
         ScalarStyle::SingleQuoted => {
@@ -590,7 +726,7 @@ fn scalar<S: YamlFragments>(
         }
         _ => {}
     }
-    Ok(scalar_value(text, style, tag))
+    scalar_value(text, style, tag)
 }
 
 fn scalar_value(text: String, style: ScalarStyle, tag: Option<&Tag>) -> YamlOwned {

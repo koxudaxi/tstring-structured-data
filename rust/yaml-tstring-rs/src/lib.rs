@@ -12,8 +12,10 @@ use tstring_syntax::{
 mod materialize;
 
 pub use materialize::{
-    YamlFragments, YamlInterpolations, YamlMappingKeys, YamlMaterializer, assemble_chunks,
-    materialize_tag, parse_tag_directives, render_block_scalar, yaml_chunks_have_interpolation,
+    YamlAnchorDefinition, YamlAnchoredNode, YamlFragments, YamlInterpolations, YamlKeySource,
+    YamlMappingKeys, YamlMaterializer, assemble_chunks, materialize_tag, parse_tag_directives,
+    payload_error, render_block_scalar, resolve_anchor_definition, scalar_node,
+    yaml_chunks_have_interpolation,
 };
 
 const YAML_VALUE_PYTHON_TYPE: &str = "str | int | float | bool | None | datetime.date | datetime.time | datetime.datetime | list[object] | tuple[object, ...] | dict[object, object]";
@@ -1493,13 +1495,21 @@ impl YamlParser {
         let entry_start = self.mark();
         let explicit =
             self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '[' | '{'));
-        if explicit {
-            self.consume_char('?')?;
-            self.skip_inline_spaces();
+        // `?x` alone is a plain scalar, but `?x: v` is the pair `? x: v`, as
+        // in a flow mapping.
+        let question = !explicit && self.current_char() == Some('?');
+        let restart = (self.index, self.stopped_block.clone());
+        let mut key_value = if explicit {
+            self.parse_flow_explicit_key(&[':', ',', ']'])?
+        } else {
+            self.parse_inline_value(Some(&[':', ',', ']']), 0, false)?
+        };
+        let mut saw_line_break = self.skip_flow_separation_with_breaks();
+        if question && self.current_char() == Some(':') {
+            (self.index, self.stopped_block) = restart;
+            key_value = self.parse_flow_explicit_key(&[':', ',', ']'])?;
+            saw_line_break = self.skip_flow_separation_with_breaks();
         }
-
-        let key_value = self.parse_inline_value(Some(&[':', ',', ']']), 0, false)?;
-        let saw_line_break = self.skip_flow_separation_with_breaks();
         if self.current_char() != Some(':') {
             if explicit {
                 return Err(self.error("Expected ':' in YAML template."));
@@ -1594,14 +1604,29 @@ impl YamlParser {
 
     fn parse_flow_key(&mut self) -> BackendResult<YamlKeyNode> {
         let start = self.mark();
-        let explicit =
-            self.current_char() == Some('?') && matches!(self.peek_char(1), Some(' ' | '[' | '{'));
-        if explicit {
-            self.consume_char('?')?;
-            self.skip_inline_spaces();
-        }
-        let value = self.parse_inline_value(Some(&[':', ',', '}']), 0, false)?;
+        let value = if self.current_char() == Some('?') {
+            self.parse_flow_explicit_key(&[':', ',', '}'])?
+        } else {
+            self.parse_inline_value(Some(&[':', ',', '}']), 0, false)?
+        };
         Ok(self.classify_key_value(start, value))
+    }
+
+    /// The key after the explicit-key indicator `?` of a flow entry. In flow
+    /// collections `?` at the start of a key is always the indicator, so
+    /// `{?x: 1}` is `{? x: 1}`; with no key after it the key is null.
+    fn parse_flow_explicit_key(&mut self, stop_chars: &[char]) -> BackendResult<YamlValueNode> {
+        self.consume_char('?')?;
+        self.skip_inline_spaces();
+        if self
+            .current_char()
+            .is_some_and(|ch| stop_chars.contains(&ch) || matches!(ch, ']' | '}'))
+        {
+            return Ok(YamlValueNode::Scalar(YamlScalarNode::Plain(
+                null_plain_scalar(),
+            )));
+        }
+        self.parse_inline_value(Some(stop_chars), 0, false)
     }
 
     fn ensure_single_line_implicit_key(&self, start_index: usize) -> BackendResult<()> {
@@ -2468,7 +2493,7 @@ fn validate_value_node(
             for entry in &node.entries {
                 validate_key_node(&entry.key, directives)?;
                 if let Some(key) = materialize::static_key(&entry.key, directives) {
-                    keys.insert(key, &entry.key.span)?;
+                    keys.insert(key, Some(&entry.key.span))?;
                 }
                 validate_value_node(&entry.value, directives)?;
             }
@@ -2958,9 +2983,13 @@ fn push_yaml_section(output: &mut String, section: String) {
     output.push_str(&section);
 }
 
-fn normalize_flow_key_text(rendered_key: String) -> String {
-    if rendered_key.starts_with('?') && !rendered_key.starts_with("? ") {
-        return format!("? {}", &rendered_key[1..]);
+/// The text of a flow mapping key. In a flow collection `?` at the start of
+/// a key is the explicit-key indicator, so a key whose text starts with `?`
+/// is written after one: `?x` is `? ?x`.
+#[must_use]
+pub fn normalize_flow_key_text(rendered_key: String) -> String {
+    if rendered_key.starts_with('?') {
+        return format!("? {rendered_key}");
     }
     rendered_key
 }
@@ -3092,7 +3121,7 @@ fn align_value_with_ast(node: &YamlValueNode, normalized: &mut NormalizedValue) 
         YamlValueNode::Mapping(mapping) => {
             if let NormalizedValue::Mapping(entries) = normalized {
                 for (entry_node, entry) in mapping.entries.iter().zip(entries.iter_mut()) {
-                    align_key_with_ast(mapping.flow, &entry_node.key, &mut entry.key);
+                    align_key_with_ast(&entry_node.key, &mut entry.key);
                     align_value_with_ast(&entry_node.value, &mut entry.value);
                 }
             }
@@ -3108,17 +3137,8 @@ fn align_value_with_ast(node: &YamlValueNode, normalized: &mut NormalizedValue) 
     }
 }
 
-fn align_key_with_ast(flow_mapping: bool, key: &YamlKeyNode, normalized: &mut NormalizedKey) {
+fn align_key_with_ast(key: &YamlKeyNode, normalized: &mut NormalizedKey) {
     match &key.value {
-        YamlKeyValue::Scalar(YamlScalarNode::Plain(node))
-            if flow_mapping && plain_scalar_starts_with_question(node) =>
-        {
-            if let NormalizedKey::String(value) = normalized
-                && let Some(stripped) = value.strip_prefix('?')
-            {
-                *value = stripped.to_owned();
-            }
-        }
         YamlKeyValue::Complex(value) => align_key_value_with_ast(value, normalized),
         YamlKeyValue::Scalar(_) | YamlKeyValue::Interpolation(_) => {}
     }
@@ -3139,20 +3159,13 @@ fn align_key_value_with_ast(node: &YamlValueNode, normalized: &mut NormalizedKey
         YamlValueNode::Mapping(mapping) => {
             if let NormalizedKey::Mapping(entries) = normalized {
                 for (entry_node, entry) in mapping.entries.iter().zip(entries.iter_mut()) {
-                    align_key_with_ast(mapping.flow, &entry_node.key, &mut entry.key);
+                    align_key_with_ast(&entry_node.key, &mut entry.key);
                     align_key_value_with_ast(&entry_node.value, &mut entry.value);
                 }
             }
         }
         YamlValueNode::Scalar(_) | YamlValueNode::Interpolation(_) => {}
     }
-}
-
-fn plain_scalar_starts_with_question(node: &YamlPlainScalarNode) -> bool {
-    let Some(YamlChunk::Text(text)) = node.chunks.first() else {
-        return false;
-    };
-    text.value.starts_with('?')
 }
 
 fn is_set_tag_literal(tag: &YamlTagNode) -> bool {

@@ -7,10 +7,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use tstring_syntax::{BackendError, BackendResult, TemplateInput, TemplateSegment};
 use tstring_yaml::{
-    YamlAliasNode, YamlChunk, YamlFragments, YamlInterpolationNode, YamlInterpolations,
-    YamlKeyNode, YamlKeyValue, YamlMappingNode, YamlMaterializer, YamlPlainScalarNode, YamlProfile,
-    YamlScalarNode, YamlStreamNode, YamlValueNode, parse_tag_directives,
-    yaml_chunks_have_interpolation,
+    YamlAliasNode, YamlAnchorDefinition, YamlAnchoredNode, YamlChunk, YamlFragments,
+    YamlInterpolationNode, YamlInterpolations, YamlKeyNode, YamlKeySource, YamlKeyValue,
+    YamlMappingKeys, YamlMappingNode, YamlMaterializer, YamlPlainScalarNode, YamlProfile,
+    YamlScalarNode, YamlStreamNode, YamlValueNode, normalize_flow_key_text, parse_tag_directives,
+    payload_error, resolve_anchor_definition, scalar_node, yaml_chunks_have_interpolation,
 };
 
 pub struct YamlRenderOutput {
@@ -33,10 +34,16 @@ enum StandalonePayloadParseResult {
     Valid(YamlValueNode),
 }
 
+/// The interpolations of a template being rendered. Each one is read from
+/// Python once, here, and every render path uses that reading, so the text
+/// and the data that a render produces, and the checks on them, see the same
+/// values.
 struct YamlPreparedDocument<'a> {
     template: &'a BoundTemplate,
     formatted_slots: Vec<PreparedFormattedSlot>,
     standalone_payloads: Vec<StandalonePayloadParseResult>,
+    fragments: Vec<Option<String>>,
+    keys: Vec<Option<(String, YamlOwned)>>,
 }
 
 impl<'a> YamlPreparedDocument<'a> {
@@ -51,7 +58,65 @@ impl<'a> YamlPreparedDocument<'a> {
                 StandalonePayloadParseResult::Unresolved;
                 template.interpolation_count()
             ],
+            fragments: vec![None; template.interpolation_count()],
+            keys: vec![None; template.interpolation_count()],
         }
+    }
+
+    /// The text of an interpolation without a format inside a scalar, tag,
+    /// anchor or alias.
+    fn fragment_text(
+        &mut self,
+        py: Python<'_>,
+        chunk: &YamlInterpolationNode,
+    ) -> BackendResult<String> {
+        let index = chunk.interpolation_index;
+        if let Some(Some(text)) = self.fragments.get(index) {
+            return Ok(text.clone());
+        }
+        let value = self.template.bind_value(py, index)?;
+        let text = if let Ok(value) = value.extract::<String>() {
+            value
+        } else {
+            let fragment_error = |err: PyErr| {
+                BackendError::unrepresentable_at(
+                    "yaml.unrepresentable.fragment",
+                    format!(
+                        "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
+                        expression(self.template, chunk)
+                    ),
+                    Some(chunk.span.clone()),
+                )
+            };
+            value
+                .str()
+                .map_err(fragment_error)?
+                .extract::<String>()
+                .map_err(fragment_error)?
+        };
+        if let Some(slot) = self.fragments.get_mut(index) {
+            *slot = Some(text.clone());
+        }
+        Ok(text)
+    }
+
+    /// A whole-key interpolation without a format: the text that text
+    /// rendering writes for it, and the node that text stands for.
+    fn python_key(
+        &mut self,
+        py: Python<'_>,
+        node: &YamlInterpolationNode,
+    ) -> BackendResult<(String, YamlOwned)> {
+        let index = node.interpolation_index;
+        if let Some(Some(key)) = self.keys.get(index) {
+            return Ok(key.clone());
+        }
+        let value = self.template.bind_value(py, index)?;
+        let key = python_key(value, Some(node.span.clone()))?;
+        if let Some(slot) = self.keys.get_mut(index) {
+            *slot = Some(key.clone());
+        }
+        Ok(key)
     }
 
     fn formatted_text(
@@ -165,6 +230,16 @@ impl YamlFragments for PyYamlFragments<'_, '_, '_> {
 struct PyYamlInterpolations<'a, 'b, 'py> {
     fragments: PyYamlFragments<'a, 'b, 'py>,
     profile: YamlProfile,
+    output: YamlOutput,
+}
+
+/// Which output the nodes are built for. They differ in one place: text
+/// rendering writes a formatted key as a quoted string, while data reads
+/// the formatted text as YAML.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum YamlOutput {
+    Text,
+    Data,
 }
 
 impl<'a, 'b, 'py> PyYamlInterpolations<'a, 'b, 'py> {
@@ -172,10 +247,12 @@ impl<'a, 'b, 'py> PyYamlInterpolations<'a, 'b, 'py> {
         py: Python<'py>,
         prepared: &'a mut YamlPreparedDocument<'b>,
         profile: YamlProfile,
+        output: YamlOutput,
     ) -> Self {
         Self {
             fragments: PyYamlFragments { py, prepared },
             profile,
+            output,
         }
     }
 }
@@ -199,12 +276,28 @@ impl YamlInterpolations for PyYamlInterpolations<'_, '_, '_> {
         )
     }
 
-    fn value(&mut self, node: &YamlInterpolationNode, key: bool) -> BackendResult<YamlOwned> {
+    fn value(&mut self, node: &YamlInterpolationNode) -> BackendResult<YamlOwned> {
         let PyYamlFragments { py, prepared } = &mut self.fragments;
         let value = prepared
             .template
             .bind_value(*py, node.interpolation_index)?;
-        materialize_python_value(value, key, Some(node.span.clone()))
+        materialize_python_value(value, Some(node.span.clone()))
+    }
+
+    fn key(&mut self, node: &YamlInterpolationNode) -> BackendResult<YamlKeySource> {
+        let PyYamlFragments { py, prepared } = &mut self.fragments;
+        match prepared.formatted_text(*py, node.interpolation_index, node.span.clone())? {
+            Some(formatted) if self.output == YamlOutput::Text => Ok(YamlKeySource::Node(
+                YamlOwned::Value(ScalarOwned::String(formatted)),
+            )),
+            Some(_) => match self.payload(node)? {
+                Some(payload) => Ok(YamlKeySource::Payload(payload)),
+                None => unreachable!("formatted interpolations have a payload"),
+            },
+            None => prepared
+                .python_key(*py, node)
+                .map(|(_, key)| YamlKeySource::Node(key)),
+        }
     }
 }
 
@@ -222,9 +315,27 @@ impl DocumentContextPlan {
     }
 }
 
+/// The anchors of a document seen so far while rendering or validating it.
 #[derive(Default)]
-struct ValidationContext {
+struct ValidationContext<'t> {
     anchors: HashMap<String, ()>,
+    /// The anchored nodes of text rendering, in document order, built only
+    /// when an alias key needs one.
+    definitions: Vec<YamlAnchorDefinition<'t>>,
+}
+
+impl<'t> ValidationContext<'t> {
+    fn define(&mut self, name: String, node: YamlAnchoredNode<'t>, visible: usize) {
+        self.anchors.insert(name.clone(), ());
+        self.definitions
+            .push(YamlAnchorDefinition::new(name, node, visible));
+    }
+}
+
+/// A mapping key as text rendering writes it, with the node it stands for.
+struct RenderedKey {
+    text: String,
+    node: YamlOwned,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,13 +396,7 @@ pub fn render_document_text(
     node: &YamlStreamNode,
 ) -> BackendResult<String> {
     let mut prepared = YamlPreparedDocument::new(template);
-    let (text, plans) = render_and_validate_stream(py, &mut prepared, profile, node)?;
-    for (document, plan) in node.documents.iter().zip(plans.iter()) {
-        YamlMaterializer::new(&plan.directives).check_keys(
-            &mut PyYamlInterpolations::new(py, &mut prepared, profile),
-            &document.value,
-        )?;
-    }
+    let (text, _) = render_and_validate_stream(py, &mut prepared, profile, node)?;
     Ok(text)
 }
 
@@ -403,20 +508,63 @@ fn materialize_document_value(
     node: &YamlValueNode,
     plan: &DocumentContextPlan,
 ) -> BackendResult<YamlOwned> {
-    YamlMaterializer::new(&plan.directives)
-        .value(&mut PyYamlInterpolations::new(py, prepared, profile), node)
+    YamlMaterializer::new(&plan.directives).value(
+        &mut PyYamlInterpolations::new(py, prepared, profile, YamlOutput::Data),
+        node,
+    )
+}
+
+/// A Python value used as a whole mapping key: the text that text rendering
+/// writes for it, and the node that text stands for. An object of a type
+/// YAML has no node for becomes the string `str()` gives, read once.
+fn python_key(
+    value: &Bound<'_, PyAny>,
+    span: Option<tstring_syntax::SourceSpan>,
+) -> BackendResult<(String, YamlOwned)> {
+    if let Some(node) = python_node(value, span.clone())? {
+        return Ok((render_python_value(value, span)?, node));
+    }
+    let key_error = |err: PyErr| {
+        BackendError::unrepresentable_at("yaml.unrepresentable.key", err.to_string(), span.clone())
+    };
+    let text = value
+        .str()
+        .map_err(key_error)?
+        .extract::<String>()
+        .map_err(key_error)?;
+    Ok((
+        serde_json::to_string(&text).unwrap(),
+        YamlOwned::Value(ScalarOwned::String(text)),
+    ))
 }
 
 fn materialize_python_value(
     value: &Bound<'_, PyAny>,
-    key_mode: bool,
     span: Option<tstring_syntax::SourceSpan>,
 ) -> BackendResult<YamlOwned> {
+    python_node(value, span.clone())?.ok_or_else(|| {
+        BackendError::unrepresentable_at(
+            "yaml.unrepresentable.value",
+            format!(
+                "Interpolation could not be rendered as YAML from {}.",
+                type_name(value)
+            ),
+            span,
+        )
+    })
+}
+
+/// The node of a Python value of a type that YAML represents, or `None` for
+/// any other object.
+fn python_node(
+    value: &Bound<'_, PyAny>,
+    span: Option<tstring_syntax::SourceSpan>,
+) -> BackendResult<Option<YamlOwned>> {
     if value.is_none() {
-        return Ok(YamlOwned::Value(ScalarOwned::Null));
+        return Ok(Some(YamlOwned::Value(ScalarOwned::Null)));
     }
     if let Ok(value) = value.extract::<bool>() {
-        return Ok(YamlOwned::Value(ScalarOwned::Boolean(value)));
+        return Ok(Some(YamlOwned::Value(ScalarOwned::Boolean(value))));
     }
     if let Some(value_text) = exact_integer_string(value).map_err(|err| {
         BackendError::unrepresentable_at(
@@ -425,8 +573,8 @@ fn materialize_python_value(
             span.clone(),
         )
     })? {
-        return Ok(YamlOwned::Value(ScalarOwned::parse_from_cow(Cow::Owned(
-            value_text,
+        return Ok(Some(YamlOwned::Value(ScalarOwned::parse_from_cow(
+            Cow::Owned(value_text),
         ))));
     }
     if let Ok(value) = value.extract::<f64>() {
@@ -437,12 +585,12 @@ fn materialize_python_value(
                 span,
             ));
         }
-        return Ok(YamlOwned::Value(ScalarOwned::parse_from_cow(Cow::Owned(
-            finite_float_string(value),
+        return Ok(Some(YamlOwned::Value(ScalarOwned::parse_from_cow(
+            Cow::Owned(finite_float_string(value)),
         ))));
     }
     if let Ok(value) = value.extract::<String>() {
-        return Ok(YamlOwned::Value(ScalarOwned::String(value)));
+        return Ok(Some(YamlOwned::Value(ScalarOwned::String(value))));
     }
     if let Ok(value) = value.downcast::<PyDateTime>() {
         let rendered = value
@@ -455,13 +603,7 @@ fn materialize_python_value(
                     span,
                 )
             })?;
-        let scalar = ScalarOwned::parse_from_cow_and_metadata(
-            Cow::Owned(rendered),
-            ScalarStyle::Plain,
-            None,
-        )
-        .unwrap_or_else(|| ScalarOwned::String(String::new()));
-        return Ok(YamlOwned::Value(scalar));
+        return Ok(Some(plain_scalar_node(rendered)));
     }
     if let Ok(value) = value.downcast::<PyDate>() {
         let rendered = value
@@ -470,13 +612,7 @@ fn materialize_python_value(
             .map_err(|err| {
                 BackendError::unrepresentable_at("yaml.unrepresentable.date", err.to_string(), span)
             })?;
-        let scalar = ScalarOwned::parse_from_cow_and_metadata(
-            Cow::Owned(rendered),
-            ScalarStyle::Plain,
-            None,
-        )
-        .unwrap_or_else(|| ScalarOwned::String(String::new()));
-        return Ok(YamlOwned::Value(scalar));
+        return Ok(Some(plain_scalar_node(rendered)));
     }
     if let Ok(value) = value.downcast::<PyTime>() {
         let rendered = value
@@ -485,22 +621,19 @@ fn materialize_python_value(
             .map_err(|err| {
                 BackendError::unrepresentable_at("yaml.unrepresentable.time", err.to_string(), span)
             })?;
-        let scalar = ScalarOwned::parse_from_cow_and_metadata(
-            Cow::Owned(rendered),
-            ScalarStyle::Plain,
-            None,
-        )
-        .unwrap_or_else(|| ScalarOwned::String(String::new()));
-        return Ok(YamlOwned::Value(scalar));
+        return Ok(Some(plain_scalar_node(rendered)));
     }
     if let Ok(list) = value.downcast::<PyList>() {
         let items = list
             .iter()
-            .map(|item| materialize_python_value(&item, false, span.clone()))
+            .map(|item| materialize_python_value(&item, span.clone()))
             .collect::<BackendResult<Vec<_>>>()?;
-        return Ok(YamlOwned::Sequence(items));
+        return Ok(Some(YamlOwned::Sequence(items)));
     }
     if let Ok(dict) = value.downcast::<PyDict>() {
+        // Keys that differ in Python can be one YAML key, so the mapping is
+        // checked like the mappings of a template.
+        let mut keys = YamlMappingKeys::default();
         let mut mapping = MappingOwned::new();
         for (key, item) in dict.iter() {
             let key_value = if key.is_none()
@@ -511,7 +644,7 @@ fn materialize_python_value(
                 || key.extract::<f64>().is_ok()
                 || key.extract::<bool>().is_ok()
             {
-                materialize_python_value(&key, true, span.clone())?
+                materialize_python_value(&key, span.clone())?
             } else {
                 return Err(BackendError::unrepresentable_at(
                     "yaml.unrepresentable.key",
@@ -522,48 +655,27 @@ fn materialize_python_value(
                     span,
                 ));
             };
-            mapping.insert(
-                key_value,
-                materialize_python_value(&item, false, span.clone())?,
-            );
+            keys.insert(key_value.clone(), span.as_ref())?;
+            mapping.insert(key_value, materialize_python_value(&item, span.clone())?);
         }
-        return Ok(YamlOwned::Mapping(mapping));
+        return Ok(Some(YamlOwned::Mapping(mapping)));
     }
     if let Ok(tuple) = value.downcast::<PyTuple>() {
         let items = tuple
             .iter()
-            .map(|item| materialize_python_value(&item, false, span.clone()))
+            .map(|item| materialize_python_value(&item, span.clone()))
             .collect::<BackendResult<Vec<_>>>()?;
-        return Ok(YamlOwned::Sequence(items));
+        return Ok(Some(YamlOwned::Sequence(items)));
     }
-    if key_mode {
-        let text = value
-            .str()
-            .map_err(|err| {
-                BackendError::unrepresentable_at(
-                    "yaml.unrepresentable.key",
-                    err.to_string(),
-                    span.clone(),
-                )
-            })?
-            .extract::<String>()
-            .map_err(|err| {
-                BackendError::unrepresentable_at(
-                    "yaml.unrepresentable.key",
-                    err.to_string(),
-                    span.clone(),
-                )
-            })?;
-        return Ok(YamlOwned::Value(ScalarOwned::String(text)));
-    }
-    Err(BackendError::unrepresentable_at(
-        "yaml.unrepresentable.value",
-        format!(
-            "Interpolation could not be rendered as YAML from {}.",
-            type_name(value)
-        ),
-        span,
-    ))
+    Ok(None)
+}
+
+/// The node of the plain scalar `text`.
+fn plain_scalar_node(text: String) -> YamlOwned {
+    YamlOwned::Value(
+        ScalarOwned::parse_from_cow_and_metadata(Cow::Owned(text), ScalarStyle::Plain, None)
+            .unwrap_or_else(|| ScalarOwned::String(String::new())),
+    )
 }
 
 fn formatted_yaml_document_structure_message(expression: &str) -> String {
@@ -664,16 +776,10 @@ fn prepare_decorated_value<'a>(
     })
 }
 
-fn register_anchor(validation: &mut ValidationContext, anchor_name: Option<String>) {
-    if let Some(anchor_name) = anchor_name {
-        validation.anchors.insert(anchor_name, ());
-    }
-}
-
 fn validate_alias_name(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
-    validation: &ValidationContext,
+    validation: &ValidationContext<'_>,
     node: &YamlAliasNode,
 ) -> BackendResult<String> {
     let name = assemble_chunks(py, prepared, &node.chunks, true)?;
@@ -689,7 +795,7 @@ fn validate_value_interpolation(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'_>,
     plan: &mut DocumentContextPlan,
     node: &YamlInterpolationNode,
     indent: usize,
@@ -719,7 +825,8 @@ fn validate_value_interpolation(
             }
             validate_value(
                 py, prepared, profile, &payload, validation, plan, context, mode,
-            )?;
+            )
+            .map_err(|error| payload_error(error, &node.span))?;
             return Ok(RenderedYamlValue {
                 text: formatted,
                 layout: rendered_payload.layout,
@@ -734,10 +841,10 @@ fn validate_value_interpolation(
         || value.downcast::<PyDict>().is_ok()
         || value.downcast::<PyTuple>().is_ok()
     {
-        let owned = materialize_python_value(&value, false, Some(node.span.clone()))?;
+        let owned = materialize_python_value(&value, Some(node.span.clone()))?;
         return render_owned_value(&owned, indent, context);
     }
-    render_python_value(&value, false, Some(node.span.clone())).map(RenderedYamlValue::inline)
+    render_python_value(&value, Some(node.span.clone())).map(RenderedYamlValue::inline)
 }
 
 fn payload_layout(node: &YamlValueNode) -> RenderedYamlValue {
@@ -780,16 +887,19 @@ fn ensure_layout_allowed(
     Ok(())
 }
 
+/// Validates `node` for data, or, for text, a node of formatted text that
+/// text rendering writes as it is.
 fn validate_value(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
     node: &YamlValueNode,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'_>,
     plan: &mut DocumentContextPlan,
     context: CollectionRenderContext,
     mode: ValidationMode,
 ) -> BackendResult<()> {
+    let visible = validation.definitions.len();
     let prepared_value = prepare_decorated_value(py, prepared, node, &plan.directives, false)?;
     let inner = prepared_value.inner;
 
@@ -800,8 +910,23 @@ fn validate_value(
             } else {
                 CollectionRenderContext::BlockAllowed
             };
+            // Data checks its keys as it builds them; text checks here the
+            // keys it writes.
+            let mut keys = (mode == ValidationMode::Text).then(YamlMappingKeys::default);
             for entry in &node.entries {
+                let visible = validation.definitions.len();
                 validate_key(py, prepared, profile, &entry.key, validation, plan, mode)?;
+                if let Some(keys) = &mut keys {
+                    let key = YamlMaterializer::with_definitions(
+                        &plan.directives,
+                        &mut validation.definitions[..visible],
+                    )
+                    .key(
+                        &mut PyYamlInterpolations::new(py, prepared, profile, YamlOutput::Text),
+                        &entry.key,
+                    )?;
+                    keys.insert(key, Some(&entry.key.span))?;
+                }
                 validate_value(
                     py,
                     prepared,
@@ -858,7 +983,17 @@ fn validate_value(
         }
     }
 
-    register_anchor(validation, prepared_value.anchor_name);
+    if let Some(name) = prepared_value.anchor_name {
+        if mode == ValidationMode::Text {
+            validation.define(
+                name,
+                YamlAnchoredNode::Owned(Box::new(node.clone())),
+                visible,
+            );
+        } else {
+            validation.anchors.insert(name, ());
+        }
+    }
 
     Ok(())
 }
@@ -868,7 +1003,7 @@ fn validate_key(
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
     node: &YamlKeyNode,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'_>,
     plan: &mut DocumentContextPlan,
     mode: ValidationMode,
 ) -> BackendResult<()> {
@@ -878,13 +1013,7 @@ fn validate_key(
                 .formatted_text(py, value.interpolation_index, value.span.clone())?
                 .is_none()
             {
-                let _ = render_python_value(
-                    prepared
-                        .template
-                        .bind_value(py, value.interpolation_index)?,
-                    true,
-                    Some(value.span.clone()),
-                )?;
+                let _ = prepared.python_key(py, value)?;
             }
         }
         YamlKeyValue::Scalar(YamlScalarNode::Alias(node)) => {
@@ -923,17 +1052,18 @@ fn validate_key(
     Ok(())
 }
 
-fn render_value(
+fn render_value<'t>(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
-    node: &YamlValueNode,
+    node: &'t YamlValueNode,
     indent: usize,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'t>,
     plan: &mut DocumentContextPlan,
     context: CollectionRenderContext,
     mode: ValidationMode,
 ) -> BackendResult<RenderedYamlValue> {
+    let visible = validation.definitions.len();
     let prepared_value = prepare_decorated_value(py, prepared, node, &plan.directives, true)?;
     let inner = prepared_value.inner;
 
@@ -964,13 +1094,15 @@ fn render_value(
             ))
         }
         YamlValueNode::Scalar(YamlScalarNode::Plain(node)) => {
-            RenderedYamlValue::inline(render_plain_scalar(py, prepared, node)?)
+            RenderedYamlValue::inline(render_plain_scalar(py, prepared, node)?.into_text())
         }
         YamlValueNode::Decorated(_) => {
             unreachable!("decorated values are unwrapped before rendering")
         }
     };
-    register_anchor(validation, prepared_value.anchor_name);
+    if let Some(name) = prepared_value.anchor_name {
+        validation.define(name, YamlAnchoredNode::Borrowed(node), visible);
+    }
     if prepared_value.prefix.is_empty() {
         return Ok(rendered);
     }
@@ -992,35 +1124,24 @@ fn apply_rendered_prefix(prefix: String, rendered: RenderedYamlValue) -> Rendere
     }
 }
 
-fn render_mapping(
+fn render_mapping<'t>(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
-    node: &YamlMappingNode,
+    node: &'t YamlMappingNode,
     indent: usize,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'t>,
     plan: &mut DocumentContextPlan,
 ) -> BackendResult<RenderedYamlValue> {
+    // The keys are checked as they are written, from the node each written
+    // key stands for.
+    let mut keys = YamlMappingKeys::default();
     if node.flow {
         let mut entries = Vec::new();
         for entry in &node.entries {
-            let rendered_key = if let YamlKeyValue::Complex(key) = &entry.key.value {
-                render_value(
-                    py,
-                    prepared,
-                    profile,
-                    key,
-                    indent,
-                    validation,
-                    plan,
-                    CollectionRenderContext::FlowRequired,
-                    ValidationMode::Text,
-                )?
-                .text
-            } else {
-                render_key(py, prepared, profile, &entry.key, validation, plan)?
-            };
-            let rendered_key = normalize_flow_key_text(rendered_key);
+            let key = render_key(py, prepared, profile, &entry.key, indent, validation, plan)?;
+            keys.insert(key.node, Some(&entry.key.span))?;
+            let rendered_key = normalize_flow_key_text(key.text);
             let rendered_value = render_value(
                 py,
                 prepared,
@@ -1042,41 +1163,16 @@ fn render_mapping(
 
     let mut rendered = String::new();
     for entry in &node.entries {
-        if let YamlKeyValue::Complex(key) = &entry.key.value {
-            let rendered_key = render_value(
-                py,
-                prepared,
-                profile,
-                key,
-                indent + 2,
-                validation,
-                plan,
-                CollectionRenderContext::FlowRequired,
-                ValidationMode::Text,
-            )?;
-            let rendered_value = render_value(
-                py,
-                prepared,
-                profile,
-                &entry.value,
-                indent + 2,
-                validation,
-                plan,
-                CollectionRenderContext::BlockAllowed,
-                ValidationMode::Text,
-            )?;
-            push_yaml_section(
-                &mut rendered,
-                format!("{}? {}", " ".repeat(indent), rendered_key.text),
-            );
-            push_rendered_value_with_prefix(
-                &mut rendered,
-                format!("{}:", " ".repeat(indent)),
-                rendered_value,
-            );
-            continue;
-        }
-        let key = render_key(py, prepared, profile, &entry.key, validation, plan)?;
+        let key = render_key(
+            py,
+            prepared,
+            profile,
+            &entry.key,
+            indent + 2,
+            validation,
+            plan,
+        )?;
+        keys.insert(key.node, Some(&entry.key.span))?;
         let rendered_value = render_value(
             py,
             prepared,
@@ -1088,29 +1184,34 @@ fn render_mapping(
             CollectionRenderContext::BlockAllowed,
             ValidationMode::Text,
         )?;
+        if matches!(entry.key.value, YamlKeyValue::Complex(_)) {
+            push_yaml_section(
+                &mut rendered,
+                format!("{}? {}", " ".repeat(indent), key.text),
+            );
+            push_rendered_value_with_prefix(
+                &mut rendered,
+                format!("{}:", " ".repeat(indent)),
+                rendered_value,
+            );
+            continue;
+        }
         push_rendered_value_with_prefix(
             &mut rendered,
-            format!("{}{}:", " ".repeat(indent), key),
+            format!("{}{}:", " ".repeat(indent), key.text),
             rendered_value,
         );
     }
     Ok(RenderedYamlValue::block(rendered))
 }
 
-fn normalize_flow_key_text(rendered_key: String) -> String {
-    if rendered_key.starts_with('?') && !rendered_key.starts_with("? ") {
-        return format!("? {}", &rendered_key[1..]);
-    }
-    rendered_key
-}
-
-fn render_sequence(
+fn render_sequence<'t>(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
-    node: &tstring_yaml::YamlSequenceNode,
+    node: &'t tstring_yaml::YamlSequenceNode,
     indent: usize,
-    validation: &mut ValidationContext,
+    validation: &mut ValidationContext<'t>,
     plan: &mut DocumentContextPlan,
 ) -> BackendResult<RenderedYamlValue> {
     if node.flow {
@@ -1183,62 +1284,111 @@ fn push_rendered_value_with_prefix(
     push_yaml_section(output, format!("{prefix} {}", rendered.text));
 }
 
-fn render_key(
+/// Writes a mapping key, with the node that the written key stands for; a
+/// complex key is indented by `indent`.
+fn render_key<'t>(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     profile: YamlProfile,
-    node: &YamlKeyNode,
-    validation: &mut ValidationContext,
+    node: &'t YamlKeyNode,
+    indent: usize,
+    validation: &mut ValidationContext<'t>,
     plan: &mut DocumentContextPlan,
-) -> BackendResult<String> {
+) -> BackendResult<RenderedKey> {
     match &node.value {
         YamlKeyValue::Interpolation(value) => {
             if let Some(formatted) =
                 prepared.formatted_text(py, value.interpolation_index, value.span.clone())?
             {
-                Ok(serde_json::to_string(&formatted).unwrap())
+                Ok(RenderedKey {
+                    text: serde_json::to_string(&formatted).unwrap(),
+                    node: YamlOwned::Value(ScalarOwned::String(formatted)),
+                })
             } else {
-                render_python_value(
-                    prepared
-                        .template
-                        .bind_value(py, value.interpolation_index)?,
-                    true,
-                    Some(value.span.clone()),
-                )
+                let (text, node) = prepared.python_key(py, value)?;
+                Ok(RenderedKey { text, node })
             }
         }
-        YamlKeyValue::Scalar(YamlScalarNode::DoubleQuoted(value)) => Ok(serde_json::to_string(
-            &assemble_chunks(py, prepared, &value.chunks, false)?,
-        )
-        .unwrap()),
-        YamlKeyValue::Scalar(YamlScalarNode::SingleQuoted(value)) => Ok(format!(
-            "'{}'",
-            assemble_chunks(py, prepared, &value.chunks, false)?.replace('\'', "''")
-        )),
+        YamlKeyValue::Scalar(YamlScalarNode::DoubleQuoted(value)) => {
+            let text = assemble_chunks(py, prepared, &value.chunks, false)?;
+            Ok(RenderedKey {
+                text: serde_json::to_string(&text).unwrap(),
+                node: scalar_node(
+                    text,
+                    ScalarStyle::DoubleQuoted,
+                    yaml_chunks_have_interpolation(&value.chunks),
+                ),
+            })
+        }
+        YamlKeyValue::Scalar(YamlScalarNode::SingleQuoted(value)) => {
+            let text = assemble_chunks(py, prepared, &value.chunks, false)?;
+            Ok(RenderedKey {
+                text: format!("'{}'", text.replace('\'', "''")),
+                node: scalar_node(
+                    text,
+                    ScalarStyle::SingleQuoted,
+                    yaml_chunks_have_interpolation(&value.chunks),
+                ),
+            })
+        }
         YamlKeyValue::Scalar(YamlScalarNode::Plain(value)) => {
-            render_plain_scalar(py, prepared, value)
+            let rendered = render_plain_scalar(py, prepared, value)?;
+            let text = rendered.text();
+            let node = if rendered.quoted {
+                YamlOwned::Value(ScalarOwned::String(rendered.content))
+            } else {
+                // Unquoted text with an interpolation is written so that it
+                // reads as a string (see `plain_scalar_fragment_needs_quotes`).
+                scalar_node(
+                    rendered.content,
+                    ScalarStyle::Plain,
+                    rendered.has_interpolation,
+                )
+            };
+            Ok(RenderedKey { text, node })
         }
-        YamlKeyValue::Scalar(YamlScalarNode::Alias(node)) => {
-            let name = assemble_chunks(py, prepared, &node.chunks, true)?;
-            if !validation.anchors.contains_key(&name) {
-                return Err(BackendError::semantic(format!(
+        YamlKeyValue::Scalar(YamlScalarNode::Alias(alias)) => {
+            let name = validate_alias_name(py, prepared, validation, alias)?;
+            let node = resolve_anchor_definition(
+                &mut validation.definitions,
+                &mut PyYamlInterpolations::new(py, prepared, profile, YamlOutput::Text),
+                &plan.directives,
+                &name,
+            )?
+            .ok_or_else(|| {
+                BackendError::semantic(format!(
                     "Rendered YAML contains unknown anchor {name:?} during text validation."
-                )));
-            }
-            Ok(format!("*{name}"))
+                ))
+            })?;
+            Ok(RenderedKey {
+                text: format!("*{name}"),
+                node,
+            })
         }
-        YamlKeyValue::Complex(value) => render_value(
-            py,
-            prepared,
-            profile,
-            value,
-            0,
-            validation,
-            plan,
-            CollectionRenderContext::FlowRequired,
-            ValidationMode::Text,
-        )
-        .map(|value| value.text),
+        YamlKeyValue::Complex(value) => {
+            let visible = validation.definitions.len();
+            let text = render_value(
+                py,
+                prepared,
+                profile,
+                value,
+                indent,
+                validation,
+                plan,
+                CollectionRenderContext::FlowRequired,
+                ValidationMode::Text,
+            )?
+            .text;
+            let node = YamlMaterializer::with_definitions(
+                &plan.directives,
+                &mut validation.definitions[..visible],
+            )
+            .value(
+                &mut PyYamlInterpolations::new(py, prepared, profile, YamlOutput::Text),
+                value,
+            )?;
+            Ok(RenderedKey { text, node })
+        }
         _ => Err(BackendError::semantic(
             "YAML keys must resolve to scalar values.",
         )),
@@ -1390,22 +1540,51 @@ fn render_owned_scalar(value: &ScalarOwned) -> String {
     }
 }
 
+/// A plain scalar as text rendering writes it.
+struct RenderedPlainScalar {
+    /// The text of the scalar, before any quoting.
+    content: String,
+    quoted: bool,
+    has_interpolation: bool,
+}
+
+impl RenderedPlainScalar {
+    fn text(&self) -> String {
+        if self.content.is_empty() {
+            "null".to_owned()
+        } else if self.quoted {
+            serde_json::to_string(&self.content).unwrap()
+        } else {
+            self.content.clone()
+        }
+    }
+
+    fn into_text(self) -> String {
+        if self.content.is_empty() || self.quoted {
+            self.text()
+        } else {
+            self.content
+        }
+    }
+}
+
 fn render_plain_scalar(
     py: Python<'_>,
     prepared: &mut YamlPreparedDocument<'_>,
     node: &YamlPlainScalarNode,
-) -> BackendResult<String> {
+) -> BackendResult<RenderedPlainScalar> {
     let has_interpolation = yaml_chunks_have_interpolation(&node.chunks);
-    let text = assemble_chunks(py, prepared, &node.chunks, false)?
+    let content = assemble_chunks(py, prepared, &node.chunks, false)?
         .trim()
         .to_owned();
-    if text.is_empty() {
-        return Ok("null".to_owned());
-    }
-    if text.contains('\n') || (has_interpolation && plain_scalar_fragment_needs_quotes(&text)) {
-        return Ok(serde_json::to_string(&text).unwrap());
-    }
-    Ok(text)
+    let quoted = !content.is_empty()
+        && (content.contains('\n')
+            || (has_interpolation && plain_scalar_fragment_needs_quotes(&content)));
+    Ok(RenderedPlainScalar {
+        content,
+        quoted,
+        has_interpolation,
+    })
 }
 
 fn push_yaml_section(output: &mut String, section: String) {
@@ -1434,42 +1613,11 @@ fn interpolation_fragment(
     chunk: &YamlInterpolationNode,
     metadata: bool,
 ) -> BackendResult<String> {
-    let fragment = if let Some(formatted) =
-        prepared.formatted_text(py, chunk.interpolation_index, chunk.span.clone())?
-    {
-        formatted
-    } else {
-        let value = prepared
-            .template
-            .bind_value(py, chunk.interpolation_index)?;
-        if let Ok(value) = value.extract::<String>() {
-            value
-        } else {
-            value
-                .str()
-                .map_err(|err| {
-                    BackendError::unrepresentable_at(
-                        "yaml.unrepresentable.fragment",
-                        format!(
-                            "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
-                            expression(prepared.template, chunk)
-                        ),
-                        Some(chunk.span.clone()),
-                    )
-                })?
-                .extract::<String>()
-                .map_err(|err| {
-                    BackendError::unrepresentable_at(
-                        "yaml.unrepresentable.fragment",
-                        format!(
-                            "Interpolation {:?} could not be rendered as a YAML fragment: {err}",
-                            expression(prepared.template, chunk)
-                        ),
-                        Some(chunk.span.clone()),
-                    )
-                })?
-        }
-    };
+    let fragment =
+        match prepared.formatted_text(py, chunk.interpolation_index, chunk.span.clone())? {
+            Some(formatted) => formatted,
+            None => prepared.fragment_text(py, chunk)?,
+        };
     if metadata && (fragment.is_empty() || fragment.chars().any(char::is_whitespace)) {
         return Err(BackendError::unrepresentable_at(
             "yaml.unrepresentable.metadata",
@@ -1485,7 +1633,6 @@ fn interpolation_fragment(
 
 fn render_python_value(
     value: &Bound<'_, PyAny>,
-    key_mode: bool,
     span: Option<tstring_syntax::SourceSpan>,
 ) -> BackendResult<String> {
     if value.is_none() {
@@ -1547,7 +1694,7 @@ fn render_python_value(
     if let Ok(list) = value.downcast::<PyList>() {
         let items = list
             .iter()
-            .map(|item| render_python_value(&item, false, span.clone()))
+            .map(|item| render_python_value(&item, span.clone()))
             .collect::<BackendResult<Vec<_>>>()?;
         return Ok(format!("[ {} ]", items.join(", ")));
     }
@@ -1562,7 +1709,7 @@ fn render_python_value(
                 || key.extract::<f64>().is_ok()
                 || key.extract::<bool>().is_ok()
             {
-                render_python_value(&key, true, span.clone())?
+                render_python_value(&key, span.clone())?
             } else {
                 return Err(BackendError::unrepresentable_at(
                     "yaml.unrepresentable.key",
@@ -1575,7 +1722,7 @@ fn render_python_value(
             };
             entries.push(format!(
                 "{key_rendered}: {}",
-                render_python_value(&item, false, span.clone())?
+                render_python_value(&item, span.clone())?
             ));
         }
         return Ok(format!("{{ {} }}", entries.join(", ")));
@@ -1583,29 +1730,9 @@ fn render_python_value(
     if let Ok(tuple) = value.downcast::<PyTuple>() {
         let items = tuple
             .iter()
-            .map(|item| render_python_value(&item, false, span.clone()))
+            .map(|item| render_python_value(&item, span.clone()))
             .collect::<BackendResult<Vec<_>>>()?;
         return Ok(format!("[ {} ]", items.join(", ")));
-    }
-    if key_mode {
-        let text = value
-            .str()
-            .map_err(|err| {
-                BackendError::unrepresentable_at(
-                    "yaml.unrepresentable.key",
-                    err.to_string(),
-                    span.clone(),
-                )
-            })?
-            .extract::<String>()
-            .map_err(|err| {
-                BackendError::unrepresentable_at(
-                    "yaml.unrepresentable.key",
-                    err.to_string(),
-                    span.clone(),
-                )
-            })?;
-        return Ok(serde_json::to_string(&text).unwrap());
     }
     Err(BackendError::unrepresentable_at(
         "yaml.unrepresentable.value",

@@ -1352,7 +1352,17 @@ def test_yaml_mapping_keys_must_be_unique() -> None:
         (Template("a: &k key\n*k : 1\nkey: 2\n"), '"key"'),
         (t"? [{one}, 2]\n: a\n? [1, 2]\n: b\n", "\\[1, 2\\]"),
         (t"b: &b {{x: 1}}\nc: &c {{y: 2}}\nd:\n  <<: *b\n  <<: *c\n", '"<<"'),
+        (t'<<: {{x: 1}}\n!local "<<": {{y: 2}}\n', '"<<"'),
         (t"value: {payload!s}\n", '"a"'),
+        (Template("{?x: 1, x: 2}"), '"x"'),
+        (
+            Template(
+                "%TAG !e! tag:example.com,2020:\n"
+                "%TAG !f! tag:example.com,2020:fl\n"
+                '---\n!e!flavor "x": 1\n!f!avor "x": 2\n'
+            ),
+            '!<tag:example.com,2020:flavor> "x"',
+        ),
     ]
     for template, label in duplicates:
         for render in (render_data, render_text, render_result):
@@ -1370,6 +1380,82 @@ def test_yaml_mapping_keys_must_be_unique() -> None:
         "b": {"x": 1},
         "d": {"x": 1},
     }
+    assert render_data(Template("<<: [{x: 1}, {y: 2}]\nx: 3\n")) == {"x": 3, "y": 2}
+    assert render_data(Template('{"?x": 1, x: 2}')) == {"?x": 1, "x": 2}
+    assert render_data(Template("{?x, ??y: 1}")) == {"x": None, "?y": 1}
+    assert render_text(Template("{?x, ??y: 1}")) == "{ x: null, ? ?y: 1 }"
+
+
+class _ChangingText:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __str__(self) -> str:
+        self.calls += 1
+        return "a" if self.calls == 1 else "b"
+
+
+class _SameFloat:
+    def __float__(self) -> float:
+        return 1.5
+
+
+def test_yaml_mapping_keys_are_checked_as_the_output_writes_them() -> None:
+    for build in (
+        lambda key: t'"{key}": 1\na: 2\n',
+        lambda key: t"{key}: 1\na: 2\n",
+    ):
+        for render in (render_text, render_result, render_data):
+            key = _ChangingText()
+            with pytest.raises(TemplateSemanticError, match='key "a" cannot appear'):
+                render(build(key))
+            assert key.calls == 1
+
+    one = "1"
+    for render in (render_text, render_result):
+        with pytest.raises(TemplateSemanticError, match='key "1" cannot appear'):
+            render(t'{one!s}: first\n"1": second\n')
+    assert render_data(t'{one!s}: first\n"1": second\n') == {1: "first", "1": "second"}
+    assert render_text(t"{one!s}: first\n1: second\n") == '"1": first\n1: second'
+    with pytest.raises(TemplateSemanticError, match="key 1 cannot appear"):
+        render_result(t"{one!s}: first\n1: second\n")
+    bracket = "["
+    assert render_text(t"{bracket!s}: 1") == '"[": 1'
+
+    payload = "{a: 1, a: 2}"
+    template = t"value: {payload!s}\n"
+    for render in (render_data, render_text, render_result):
+        with pytest.raises(TemplateSemanticError) as exc_info:
+            render(template)
+        assert exc_info.value.span == ((1, 0), (1, 0))
+
+    reused = "a: &x 1\nb: &y [*x]\nc: &x 2\nd:\n  *y : first\n  [{0}]: second\n"
+    for render in (render_data, render_text, render_result):
+        with pytest.raises(TemplateSemanticError, match="key \\[1\\] cannot appear"):
+            render(Template(reused.format(1)))
+    assert render_data(Template(reused.format(2))) == {
+        "a": 1,
+        "b": [1],
+        "c": 2,
+        "d": {(1,): "first", (2,): "second"},
+    }
+
+    # Each level refers to the one before twice: text rendering writes the
+    # aliases and checks the keys without building the 2**64 nodes.
+    levels = ["a0: &a0 [x]"]
+    levels += [f"a{n}: &a{n} [*a{n - 1}, *a{n - 1}]" for n in range(1, 64)]
+    assert render_text(Template("\n".join(levels))).endswith("[ *a62, *a62 ]")
+
+    same_float = {_SameFloat(): "a", _SameFloat(): "b"}
+    big = {2**70: "a", 2**70 + 1: "b"}
+    for value in (same_float, big):
+        for render in (render_data, render_text, render_result):
+            with pytest.raises(
+                TemplateSemanticError, match="Duplicate YAML mapping key"
+            ):
+                render(t"value: {value}\n")
+    numbers = {1: "a", 2: "b"}
+    assert render_data(t"value: {numbers}\n") == {"value": {1: "a", 2: "b"}}
 
 
 def test_yaml_colon_at_the_end_of_the_input_is_a_mapping_indicator() -> None:
