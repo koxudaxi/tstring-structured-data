@@ -132,8 +132,10 @@ jobs:
             exit 1
           fi
 
-      - name: Validate lockstep package versions
-        run: python3 scripts/manage_versions.py check --tag "${{ needs.resolve-version.outputs.version }}"
+      - name: Sync and validate lockstep package versions
+        run: |
+          python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+          python3 scripts/manage_versions.py check --tag "${{ needs.resolve-version.outputs.version }}"
 
   build-package:
     needs:
@@ -164,6 +166,9 @@ jobs:
         with:
           ref: ${{ needs.resolve-version.outputs.tag_name || github.ref }}
           persist-credentials: false
+
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -220,6 +225,9 @@ jobs:
           ref: ${{ needs.resolve-version.outputs.tag_name || github.ref }}
           persist-credentials: false
 
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
+
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
         with:
@@ -275,6 +283,9 @@ jobs:
         with:
           ref: ${{ needs.resolve-version.outputs.tag_name || github.ref }}
           persist-credentials: false
+
+      - name: Sync lockstep versions to release tag
+        run: python3 scripts/manage_versions.py set "${{ needs.resolve-version.outputs.version }}"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7

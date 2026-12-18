@@ -218,16 +218,17 @@ See [Backend Support Matrix](https://tstring-structured-data.koxudaxi.dev/refere
 ## Publishing
 
 Python and Rust packages are published automatically via GitHub Actions
-when a GitHub Release draft is published. Before publishing the draft, update
-the lockstep versions and commit the manifest changes:
+when a GitHub Release draft is published. No version commit is needed first:
+the publish workflows write the release tag's version into every manifest and
+lock file before they build, and the Update CHANGELOG workflow then commits the
+same change to `main` together with the new CHANGELOG entry.
+
+`scripts/manage_versions.py` holds every version reference:
 
 ```bash
 python3 scripts/manage_versions.py set 0.2.3
 python3 scripts/manage_versions.py check --tag 0.2.3
 ```
-
-Publish workflows validate that the release tag matches the committed manifests.
-They do not rewrite versions during publish.
 
 ## See also
 

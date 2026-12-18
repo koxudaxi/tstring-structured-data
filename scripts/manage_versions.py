@@ -43,6 +43,17 @@ class Rule:
         return False
 
 
+
+def lock_package_rule(path: str, name: str, label: str) -> Rule:
+    """The version of a workspace package recorded in a lock file."""
+    return Rule(
+        path,
+        rf'(^name = "{re.escape(name)}"\nversion = "){VERSION_RE}(")$',
+        r"\g<1>{version}\g<3>",
+        label,
+    )
+
+
 RULES = [
     Rule("pyproject.toml", rf'^(version = "){VERSION_RE}(")$', r"\g<1>{version}\g<3>", "workspace version"),
     Rule(
@@ -236,6 +247,20 @@ RULES = [
         r'\g<1>{version}\g<3>',
         "bindings module __version__",
     ),
+    lock_package_rule("uv.lock", "json-tstring", "uv.lock entry json-tstring"),
+    lock_package_rule("uv.lock", "toml-tstring", "uv.lock entry toml-tstring"),
+    lock_package_rule("uv.lock", "tstring-bindings", "uv.lock entry tstring-bindings"),
+    lock_package_rule("uv.lock", "tstring-core", "uv.lock entry tstring-core"),
+    lock_package_rule("uv.lock", "tstring-structured-data-workspace", "uv.lock entry tstring-structured-data-workspace"),
+    lock_package_rule("uv.lock", "yaml-tstring", "uv.lock entry yaml-tstring"),
+    lock_package_rule("rust/Cargo.lock", "tstring-backend-e2e-tests", "Cargo.lock entry tstring-backend-e2e-tests"),
+    lock_package_rule("rust/Cargo.lock", "tstring-bindings", "Cargo.lock entry tstring-bindings"),
+    lock_package_rule("rust/Cargo.lock", "tstring-json", "Cargo.lock entry tstring-json"),
+    lock_package_rule("rust/Cargo.lock", "tstring-pyo3-bindings", "Cargo.lock entry tstring-pyo3-bindings"),
+    lock_package_rule("rust/Cargo.lock", "tstring-syntax", "Cargo.lock entry tstring-syntax"),
+    lock_package_rule("rust/Cargo.lock", "tstring-toml", "Cargo.lock entry tstring-toml"),
+    lock_package_rule("rust/Cargo.lock", "tstring-yaml", "Cargo.lock entry tstring-yaml"),
+    lock_package_rule("rust/Cargo.lock", "tstring-yaml-pyo3-tests", "Cargo.lock entry tstring-yaml-pyo3-tests"),
 ]
 
 

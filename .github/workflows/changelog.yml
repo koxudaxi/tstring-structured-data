@@ -17,6 +17,11 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.PAT }}
 
+      - name: Synchronize version files
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          python3 scripts/manage_versions.py set "${TAG#v}"
+
       - name: Get release info and update CHANGELOG
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -58,5 +63,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add CHANGELOG.md
-          git diff --cached --quiet || git commit -m "docs: update CHANGELOG.md for ${{ github.event.release.tag_name }}"
+          git add -u
+          git diff --cached --quiet || git commit -m "chore: sync release metadata for ${{ github.event.release.tag_name }}"
           git push
